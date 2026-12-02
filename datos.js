@@ -1,0 +1,244 @@
+/* ============================================================
+   Bitácora Viveros — conexión con Supabase (fase 1)
+   1. Pide correo y contraseña (o la contraseña nueva si viene de
+      una invitación o de "¿Olvidaste tu contraseña?").
+   2. Carga los datos reales y arma window.DATA con la misma forma
+      que tenía data.js, para que app.js funcione igual.
+   3. Arranca app.js.
+   ============================================================ */
+(function () {
+    'use strict';
+
+    var CFG = window.CONFIG;
+    var sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+    });
+    var vista = document.getElementById('view');
+    var nombres = {};   // user_id -> nombre, para mostrar quién anuló o corrigió
+    // Si el enlace del correo es una invitación o recuperación, primero se pide la contraseña nueva
+    var vieneDeCorreo = /type=(recovery|invite)/.test(location.hash);
+
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+    function dos(n) { return String(n).padStart(2, '0'); }
+
+    // Fecha y hora de Supabase (en UTC) -> hora local del dispositivo, ej. 2026-12-02T14:55:00-06:00
+    function marcaLocal(ts) {
+        if (!ts) return null;
+        var d = new Date(ts), off = -d.getTimezoneOffset(), a = Math.abs(off);
+        return d.getFullYear() + '-' + dos(d.getMonth() + 1) + '-' + dos(d.getDate()) + 'T' +
+            dos(d.getHours()) + ':' + dos(d.getMinutes()) + ':' + dos(d.getSeconds()) +
+            (off >= 0 ? '+' : '-') + dos(Math.floor(a / 60)) + ':' + dos(a % 60);
+    }
+
+    // Texto del cambio en una aplicación PARCIAL, armado con las columnas reales
+    function textoCambioBD(r) {
+        if (!r.cambio_algo) return '';
+        var partes = ['Cambió ' + String(r.cambio_algo).toLowerCase()];
+        if (r.dosis_aplicada) partes.push('dosis aplicada: ' + r.dosis_aplicada);
+        if (r.producto_no_aplicado) partes.push('no se aplicó ' + r.producto_no_aplicado);
+        if (r.producto_aplicado) partes.push('se aplicó ' + r.producto_aplicado);
+        return partes.join(' · ');
+    }
+
+    // Filas de la base de datos -> forma que usa app.js
+    function comunes(r) {
+        return {
+            id: r.id,
+            submission_id: r.submission_id || ('bd-' + r.id),
+            vivero_id: r.vivero_id,
+            marca_temporal: marcaLocal(r.marca_temporal),
+            responsable: r.responsable || '',
+            observaciones: r.observaciones || '',
+            razon_no: r.razon_no || '',
+            anulado: !!r.anulado,
+            motivo_anulacion: r.motivo_anulacion || '',
+            anulado_por: r.anulado_por ? (nombres[r.anulado_por] || 'otro usuario') : '',
+            anulado_en: marcaLocal(r.anulado_en)
+        };
+    }
+    function mapRiego(r) {
+        return Object.assign(comunes(r), {
+            fecha_riego: r.fecha_riego, riego_efectivo: r.riego_efectivo, tipo_riego: r.tipo_riego || ''
+        });
+    }
+    function mapAplicacion(r) {
+        return Object.assign(comunes(r), {
+            num_aplicacion: r.num_aplicacion, realizado: r.realizado, fecha_real: r.fecha_real,
+            cambio: textoCambioBD(r), cambio_algo: r.cambio_algo || '', dosis_aplicada: r.dosis_aplicada || '',
+            producto_no_aplicado: r.producto_no_aplicado || '', producto_aplicado: r.producto_aplicado || '',
+            extra_etapa: r.etapa_extra || '', extra_producto: r.producto_extra || '', extra_dosis: r.dosis_extra || ''
+        });
+    }
+
+    // Supabase entrega máximo 1000 filas por consulta: se piden por páginas
+    function traerTodo(tabla, orden) {
+        var todas = [], tam = 1000;
+        function pagina(desde) {
+            return sb.from(tabla).select('*').order(orden || 'id').range(desde, desde + tam - 1).then(function (res) {
+                if (res.error) throw res.error;
+                todas = todas.concat(res.data);
+                return res.data.length === tam ? pagina(desde + tam) : todas;
+            });
+        }
+        return pagina(0);
+    }
+
+    // Filas de plan -> un plan por lugar y temporada, como en el diseño
+    function armarPlanes(filas) {
+        var porClave = {};
+        filas.forEach(function (f) {
+            var k = f.lugar + '|' + f.temporada;
+            if (!porClave[k]) porClave[k] = { id: k, tipo: 'aplicaciones', lugar: f.lugar, temporada: f.temporada,
+                version: 1, estado: 'vigente', nota: '', filas: [] };
+            porClave[k].filas.push({ num: f.num, dds_inicio: f.dds_inicio, dds_fin: f.dds_fin, dds_ventana: f.dds_ventana || '',
+                etapa: f.etapa || '', categoria: f.categoria || '', producto: f.producto || '', dosis: f.dosis || '',
+                observacion: f.observacion || '' });
+        });
+        return Object.keys(porClave).map(function (k) {
+            porClave[k].filas.sort(function (a, b) { return a.num - b.num; });
+            return porClave[k];
+        });
+    }
+
+    function temporadaDe(texto) { var m = String(texto || '').match(/(\d{4}[A-Z])/); return m ? m[1] : ''; }
+
+    // ---------------- Pantallas antes de entrar ----------------
+    function pantalla(html) {
+        document.body.classList.add('sin-sesion');
+        vista.innerHTML = '<div class="entrada"><div class="card">' +
+            '<div><div class="brand-name" style="color:var(--green)">Bitácora Viveros</div><div class="kpi-sub">Semilla Nueva · Mejoramiento</div></div>' +
+            html + '</div></div>';
+    }
+    function aviso(texto, error) {
+        var el = document.getElementById('avisoEntrada');
+        if (el) { el.textContent = texto; el.className = 'notice ' + (error ? 'err' : 'muted'); el.hidden = !texto; }
+    }
+
+    function mostrarEntrada() {
+        pantalla(
+            '<form id="formEntrada" class="stack" style="gap:14px">' +
+                '<label class="field">Correo<input type="email" id="correo" autocomplete="username" required></label>' +
+                '<label class="field">Contraseña<input type="password" id="clave" autocomplete="current-password" required></label>' +
+                '<div id="avisoEntrada" hidden></div>' +
+                '<button type="submit" class="btn btn-primary">Entrar</button>' +
+                '<a href="#" id="olvide">¿Olvidaste tu contraseña?</a>' +
+            '</form>');
+        document.getElementById('formEntrada').addEventListener('submit', function (e) {
+            e.preventDefault();
+            var correo = document.getElementById('correo').value.trim(), clave = document.getElementById('clave').value;
+            aviso('Entrando…');
+            sb.auth.signInWithPassword({ email: correo, password: clave }).then(function (res) {
+                if (res.error) return aviso(/invalid/i.test(res.error.message) ? 'Correo o contraseña incorrectos' : 'No se pudo entrar: ' + res.error.message, true);
+                iniciar(res.data.user);
+            });
+        });
+        document.getElementById('olvide').addEventListener('click', function (e) {
+            e.preventDefault();
+            var correo = document.getElementById('correo').value.trim();
+            if (!correo) return aviso('Escribe tu correo y vuelve a tocar "¿Olvidaste tu contraseña?"', true);
+            sb.auth.resetPasswordForEmail(correo, { redirectTo: location.origin + location.pathname }).then(function (res) {
+                aviso(res.error ? 'No se pudo enviar: ' + res.error.message : 'Te enviamos un correo para crear una contraseña nueva', !!res.error);
+            });
+        });
+    }
+
+    function mostrarNuevaClave(user) {
+        pantalla(
+            '<form id="formClave" class="stack" style="gap:14px">' +
+                '<div class="kpi-sub">Crea tu contraseña para ' + esc(user.email) + '</div>' +
+                '<label class="field">Contraseña nueva (mínimo 8 caracteres)<input type="password" id="clave1" autocomplete="new-password" minlength="8" required></label>' +
+                '<label class="field">Repite la contraseña<input type="password" id="clave2" autocomplete="new-password" required></label>' +
+                '<div id="avisoEntrada" hidden></div>' +
+                '<button type="submit" class="btn btn-primary">Guardar contraseña</button>' +
+            '</form>');
+        document.getElementById('formClave').addEventListener('submit', function (e) {
+            e.preventDefault();
+            var c1 = document.getElementById('clave1').value, c2 = document.getElementById('clave2').value;
+            if (c1.length < 8) return aviso('La contraseña debe tener al menos 8 caracteres', true);
+            if (c1 !== c2) return aviso('Las dos contraseñas no coinciden', true);
+            sb.auth.updateUser({ password: c1 }).then(function (res) {
+                if (res.error) return aviso('No se pudo guardar: ' + res.error.message, true);
+                history.replaceState(null, '', location.pathname + '#/panel');
+                iniciar(user);
+            });
+        });
+    }
+
+    function sinAcceso(user) {
+        pantalla('<div class="notice warn">La cuenta <b>' + esc(user.email) + '</b> todavía no tiene acceso a la Bitácora. ' +
+            'Pide al administrador que te dé un rol.</div><button type="button" class="btn" id="salir">Salir</button>');
+        document.getElementById('salir').addEventListener('click', salir);
+    }
+
+    function errorCarga(err) {
+        pantalla('<div class="notice err">No se pudieron cargar los datos: ' + esc(err && err.message || err) + '</div>' +
+            '<button type="button" class="btn btn-primary" onclick="location.reload()">Intentar de nuevo</button>');
+    }
+
+    function salir() {
+        sb.auth.signOut().then(function () { location.replace(location.pathname); });
+    }
+
+    // ---------------- Cargar datos y arrancar la app ----------------
+    function iniciar(user) {
+        pantalla('<div class="kpi-sub">Cargando datos…</div>');
+        sb.from('perfiles').select('*').eq('user_id', user.id).maybeSingle().then(function (res) {
+            if (res.error) return errorCarga(res.error);
+            var perfil = res.data;
+            if (!perfil || !perfil.activo) return sinAcceso(user);
+
+            // SUPABASE: cada consulta solo devuelve lo que las reglas RLS dejan ver a este usuario
+            return Promise.all([
+                traerTodo('viveros'), traerTodo('plan'), traerTodo('registro_riegos'), traerTodo('registro_aplicaciones'),
+                sb.from('roles').select('*').order('creado_en'), sb.from('perfiles').select('*').order('nombre'),
+                sb.from('studies').select('study_dbid, study_name, trial_carpeta').order('study_dbid')
+            ]).then(function (r) {
+                [r[4], r[5], r[6]].forEach(function (x) { if (x.error) throw x.error; });
+                r[5].data.forEach(function (p) { nombres[p.user_id] = p.nombre; });
+
+                window.DATA = {
+                    usuarioActualId: perfil.user_id,
+                    roles: r[4].data.map(function (x) { return { id: x.id, nombre: x.nombre, permisos: x.permisos || [], fijo: x.fijo }; }),
+                    usuarios: r[5].data.map(function (p) {
+                        return { id: p.user_id, nombre: p.nombre, correo: p.correo, rol: p.rol, lugares: p.lugares || [], activo: p.activo };
+                    }),
+                    viveros: r[0].map(function (v) {
+                        return { id: v.id, nombre: v.nombre, tipo: v.tipo || '', lugar: v.lugar, temporada: v.temporada,
+                            fecha_siembra: v.fecha_siembra, activo: v.activo, study_dbid: v.study_dbid };
+                    }).filter(function (v) { return v.fecha_siembra; }),
+                    planes: armarPlanes(r[1]),
+                    planArchivoEjemplo: { nombre: '(sin archivo de ejemplo)', filas: [] },
+                    registro_riegos: r[2].map(mapRiego),
+                    registro_aplicaciones: r[3].map(mapAplicacion),
+                    // Todavía no hay datos reales de la subida a BMS en la app (llega con la Edge Function)
+                    sync: { corrida: { hora: '-', duracion: '-' }, resultados: [], noches: [] },
+                    duplicadosBloqueados: 0,
+                    pendientesEnvio: 0,
+                    catalogos: CFG.catalogos,
+                    estudiosBMS: r[6].data.map(function (s) {
+                        return { study_dbid: s.study_dbid, nombre: s.trial_carpeta || s.study_name, temporada: temporadaDe(s.trial_carpeta || s.study_name) };
+                    })
+                };
+                window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, salir: salir };
+
+                document.body.classList.remove('sin-sesion');
+                if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');
+                var s = document.createElement('script');
+                s.src = 'app.js';
+                document.body.appendChild(s);
+            });
+        }).catch(errorCarga);
+    }
+
+    // ---------------- Inicio ----------------
+    sb.auth.getSession().then(function (res) {
+        var sesion = res.data && res.data.session;
+        if (sesion && vieneDeCorreo) return mostrarNuevaClave(sesion.user);
+        if (sesion) return iniciar(sesion.user);
+        mostrarEntrada();
+    });
+})();

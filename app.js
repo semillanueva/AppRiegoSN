@@ -9,6 +9,8 @@
     
     var D = window.DATA;
     var vista = document.getElementById('view');
+    // Usuario con el que se usa la app. SUPABASE: el de la sesión de Auth. En el diseño se cambia con "Probar como".
+    var yo = usuarioPorId(D.usuarioActualId);
     // Cada registro necesita un id para corregirlo o anularlo (en Supabase es submission_id).
     D.registro_riegos.concat(D.registro_aplicaciones).forEach(function (r) { if (!r.submission_id) r.submission_id = nuevoId(); });
 
@@ -58,7 +60,7 @@
     // ----------------------------- Consultas sobre los datos -----------------------
     // SUPABASE: Cada función de este bloque se convierte en una consulta
     function viveroPorId(id) { return D.viveros.filter(function (v) { return v.id === id; })[0]; }
-    function viverosActivos() { return D.viveros.filter(function (v) { return v.activo;}); }
+    function viverosActivos() { return D.viveros.filter(function (v) { return v.activo && veLugar(v.lugar); }); }
     function ddsDe(v) { return diasEntre(deISO(v.fecha_siembra), hoy()); }
     function planVigente(tipo, lugar, temporada) {
         return D.planes.filter(function (p) {
@@ -81,6 +83,32 @@
     function riegosDe(viveroId, fechaISO) {
         return riegosValidos().filter(function (r) { return r.vivero_id === viveroId && r.fecha_riego === fechaISO; });
     }
+
+    // ---------------- Usuarios, roles y permisos (B.7) ----------------
+    // SUPABASE: roles y perfiles son tablas. Las reglas RLS revisan lo mismo en la base de datos;
+    // aquí solo se esconden pantallas y botones.
+    var PERMISOS = [
+        { id: 'registrar', nombre: 'Registrar riegos y aplicaciones' },
+        { id: 'corregir', nombre: 'Corregir registros' },
+        { id: 'anular', nombre: 'Anular registros' },
+        { id: 'planes', nombre: 'Cargar y publicar planes' },
+        { id: 'viveros', nombre: 'Crear viveros y vincular con BMS' },
+        { id: 'sync', nombre: 'Ver y lanzar la sincronización BMS' },
+        { id: 'usuarios', nombre: 'Gestionar usuarios y roles' },
+        { id: 'exportar', nombre: 'Exportar a Excel' },
+        { id: 'todos_lugares', nombre: 'Ver todos los lugares' }
+    ];
+    // Pantallas que piden un permiso. Panel, Detalle y Registros los ve cualquier usuario activo.
+    var PERMISO_RUTA = { captura: 'registrar', planes: 'planes', viveros: 'viveros', sync: 'sync', usuarios: 'usuarios' };
+    function rolPorId(id) { return D.roles.filter(function (r) { return r.id === id; })[0]; }
+    function usuarioPorId(id) { return D.usuarios.filter(function (u) { return u.id === id; })[0]; }
+    function nombreRol(u) { var r = rolPorId(u.rol); return r ? r.nombre : 'Sin rol'; }
+    function puede(permiso) {
+        var r = yo && yo.activo ? rolPorId(yo.rol) : null;
+        return !!r && r.permisos.indexOf(permiso) >= 0;
+    }
+    // Lugares que ve el usuario: todos (si su rol lo permite) o solo los suyos
+    function veLugar(lugar) { return puede('todos_lugares') || (!!yo && yo.lugares.indexOf(lugar) >= 0); }
 
     //Estado de una celda de la cuadrícula de riego
     function estadoRiegoDia(viveroId, fechaISO) {
@@ -135,19 +163,37 @@
         return res;
     }
 
+    // Estado de cada aplicación del plan en un vivero, ordenadas por DDS (lo usan el Detalle y el Excel)
+    function avancePlan(v) {
+        var plan = planVigente('aplicaciones', v.lugar, v.temporada), dds = ddsDe(v);
+        var regs = aplicacionesValidas().filter(function (r) { return r.vivero_id === v.id; })
+            .sort(function (a, b) { return a.marca_temporal < b.marca_temporal ? 1 : -1; });
+        return (plan ? plan.filas.slice() : [])
+            .sort(function (a, b) { return a.dds_inicio - b.dds_inicio || a.num - b.num; })
+            .map(function (f) {
+                var reg = regs.filter(function (r) { return r.num_aplicacion === String(f.num); })[0]; // el más reciente
+                var est = reg ? { SI: 'hecha', PARCIAL: 'parcial', NO: 'no' }[reg.realizado]
+                    : dds > f.dds_fin ? 'atrasada' : dds >= f.dds_inicio ? 'ventana' : 'proxima';
+                return { f: f, reg: reg, est: est };
+            });
+    }
+
     //----------- Estado de la interfaz ------------------------------------------
     var estado = {
         filtro: { temporada: '2026C', lugar: 'Centro Experimental', verCercanas: 'urgentes' },
         planes: { tipo: 'aplicaciones', lugar: 'Centro Experimental', temporada: '2026C', archivo: null, filas: null },
         captura: nuevaCaptura('riego'),
-        capturaLugar: D.usuario.lugar || 'Todos',
+        capturaLugar: yo.lugares[0] || 'Todos',
         viveros: { temporada: '2026C', lugar: 'Todos', ver: 'activos', form: null },
         registros: nuevoFiltroRegistros(),
+        usuarios: { form: null, nuevoRol: '' },
         enLinea: navigator.onLine
     };
     function nuevaCaptura(modo) {
         return { modo: modo, viveroId: null, fecha: aISO(hoy()), efectivo: '', tipoRiego: '', razon: '',
-                 planNum: '', realizado: '', fechaReal: aISO(hoy()), cambio: '', cambioDosis: false, cambioProducto: false, extraEtapa: '', extraProducto: '', extraDosis: '', obs: ''};
+                 planNum: '', realizado: '', fechaReal: aISO(hoy()), cambio: '', cambioDosis: false, cambioProducto: false, extraEtapa: '', extraProducto: '', extraDosis: '', obs: '',
+                 dosisAplicada: '', productoNoAplicado: '', productoAplicado: '',
+                 submissionId: nuevoId() };   // el mismo id si se reintenta: así no se duplica
     }
 
     // ----------------------------------------------------
@@ -156,7 +202,10 @@
     function renderPanel() {
         var f = estado.filtro;
         var temporada = unicos(D.viveros.map(function (v) { return v.temporada; })).sort().reverse();
-        var lugares = unicos(D.viveros.map(function (v) { return v.lugar; })).concat(['Todos']);
+        // Solo los lugares que ve el usuario; "Todos" cuando ve más de uno
+        var lugares = unicos(viverosActivos().map(function (v) { return v.lugar; }));
+        if (lugares.length > 1) lugares.push('Todos');
+        if (lugares.indexOf(f.lugar) < 0) f.lugar = lugares[0] || 'Todos';
         var viv = viverosActivos().filter(function (v) {
             return v.temporada === f.temporada && (f.lugar === 'Todos' || v.lugar === f.lugar);
         });
@@ -221,7 +270,7 @@
 
         return '' +
             '<header class="page-head">' +
-                '<div><div class="eyebrow">' + fechaLarga(hoy()) + ' · datos de ejemplo</div><h1>Panel general</h1></div>' +
+                '<div><div class="eyebrow">' + fechaLarga(hoy()) + '</div><h1>Panel general</h1></div>' +
                 '<div class="field-inline">' +
                     '<label class="field">Temporada<select data-bind="filtro.temporada">' + opciones(temporada, f.temporada) + '</select></label>' +
                     '<label class="field">Lugar<select data-bind="filtro.lugar">' + opciones(lugares, f.lugar) + '</select></label>' +
@@ -244,7 +293,7 @@
                             '<div class="seg">' + [['urgentes', 'Atrasadas y en ventana'], ['todas', 'Todas']].map(function (o) {
                                 return '<button type="button" class="verde btn-sm" data-action="panel-cercanas" data-valor="' + o[0] + '" aria-pressed="' + (f.verCercanas === o[0]) + '">' + o[1] + '</button>';
                             }).join('') + '</div>' +
-                            '<a href="#/planes">Ver plan vigente</a>' +
+                            (puede('planes') ? '<a href="#/planes">Ver plan vigente</a>' : '') +
                         '</div></div>' +
                     avisosPlan.map(function (p) {
                         return '<div class="notice warn">' + (f.lugar === 'Todos' ? '<b>' + esc(p.lugar) + ':</b> ' : '') + esc(p.nota) + '</div>';
@@ -273,7 +322,7 @@
                         '<h2>Última corrida a BMS</h2>' +
                         '<div style="display:flex;align-items:baseline;gap:10px"><div class="kpi-value ' + (ok === r.length ? 'good' : 'bad') + '" style="font-size:28px">' + ok + ' de ' + r.length + '</div><div class="kpi-sub">viveros sin errores</div></div>' +
                         '<div class="kpi-sub">Hoy a las ' + D.sync.corrida.hora + ' · ' + D.sync.corrida.duracion + '</div>' +
-                        '<a class="btn btn-outline-green" href="#/sync">Ver detalle de sincronización</a>' +
+                        (puede('sync') ? '<a class="btn btn-outline-green" href="#/sync">Ver detalle de sincronización</a>' : '') +
                     '</div>' +
                     '<div class="card">' +
                         '<h2>Pendientes de revisión</h2>' +
@@ -523,7 +572,7 @@
     function formVivero(v) {
         return v ? { id: v.id, nombre: v.nombre, tipo: v.tipo, lugar: v.lugar, temporada: v.temporada,
                      fecha_siembra: v.fecha_siembra, activo: v.activo, study_dbid: v.study_dbid ? String(v.study_dbid) : '' }
-                 : { id: null, nombre: '', tipo: 'Self', lugar: D.usuario.lugar || '', temporada: estado.viveros.temporada !== 'Todas' ? estado.viveros.temporada: '',
+                 : { id: null, nombre: '', tipo: 'Self', lugar: yo.lugares[0] || '', temporada: estado.viveros.temporada !== 'Todas' ? estado.viveros.temporada: '',
                      fecha_siembra: aISO(hoy()), activo: true, study_dbid: ''};
     }
 
@@ -539,7 +588,7 @@
 
         return '' +
             '<header class="page-head">' +
-                '<div><div class="eyebrow">Viveros · datos de ejemplo</div><h1>Viveros</h1>' +
+                '<div><div class="eyebrow">Viveros</div><h1>Viveros</h1>' +
                     '<p class="lead">Da de alta los viveros de cada temporada y vincúlalos con su estudio de BMS. La subida nocturna usa ese número exacto, ya no busca por nombre.</p></div>' +
                 '<button type="button" class="btn btn-primary" data-action="viv-nuevo">+ Nuevo vivero</button>' +
             '</header>' +
@@ -653,7 +702,7 @@
      // -------------------------------------------------------------
     function renderDetalleVivero() {
         var v = viveroPorId(idDeRuta());
-        if (!v) return '<div class="notice warn">No se encontró el vivero. <a href="#/viveros">Volver a Viveros</a></div>';
+        if (!v || !veLugar(v.lugar)) return '<div class="notice warn">No se encontró el vivero. <a href="#/panel">Volver al Panel</a></div>';
 
         var dds = ddsDe(v), siembra = deISO(v.fecha_siembra);
         var plan = planVigente('aplicaciones', v.lugar, v.temporada);
@@ -666,14 +715,7 @@
 
 
         // ---- Avance contra el plan: estado de cada aplicación ----
-        var filasPlan = (plan ? plan.filas.slice() : [])
-            .sort(function (a, b) { return a.dds_inicio - b.dds_inicio || a.num - b.num; })
-            .map(function (f) {
-                var reg = regsApli.filter(function (r) { return r.num_aplicacion === String(f.num); })[0]; // el más reciente
-                var est = reg ? { SI: 'hecha', PARCIAL: 'parcial', NO: 'no' }[reg.realizado]
-                    : dds > f.dds_fin ? 'atrasada' : dds >= f.dds_inicio ? 'ventana' : 'proxima';
-                return { f: f, reg: reg, est: est }; 
-            });
+        var filasPlan = avancePlan(v);
                 // Mismo cumplimiento de aplicaciones que el Panel
         var cump = cumplimientoAplicaciones(v);
         var pctApli = cump.evaluadas ? Math.round(cump.aTiempo / cump.evaluadas * 100) : null;
@@ -743,7 +785,7 @@
 
         return '' +
             '<header class="page-head">' +
-                '<div><div class="eyebrow"><a href="#/viveros">Viveros</a> · ' + esc(v.lugar + ' · ' + v.temporada) + '</div>' +
+                '<div><div class="eyebrow">' + (puede('viveros') ? '<a href="#/viveros">Viveros</a>' : 'Viveros') + ' · ' + esc(v.lugar + ' · ' + v.temporada) + '</div>' +
                     '<h1 class="titulo-vivero">' + esc(v.nombre) + '</h1>' +
                     '<p class="lead">' + esc(v.tipo) + ' · siembra ' + ddmmaaaa(v.fecha_siembra) + '  · ' + dds + ' DDS · ' +
                         (v.study_dbid ? 'Estudio BMS ' + v.study_dbid + (e && e.nombre !== v.nombre ? ' (en BMS: ' + esc(e.nombre) + ')' : '')
@@ -751,11 +793,12 @@
                         (v.activo ?  '' : ' · <b>Inactivo</b>') + '</p></div>' +
                 (v.activo
                     ? '<div class="field-inline det-botones">' +
-                        (v.study_dbid ? '' : '<button type="button" class="btn" data-action="sync-accion" data-valor="Vincular" data-id="' + v.id + '" data-vivero="' + esc(v.nombre) + '">Vincular con BMS</button>') +
-                        '<button type="button" class="btn btn-blue" data-action="det-capturar" data-modo="riego" data-valor="' + v.id + '">Registrar riego</button>' +
-                        '<button type="button" class="btn btn-primary" data-action="det-capturar" data-modo="apli" data-valor="' + v.id + '">Registrar aplicación</button>' +
+                        (v.study_dbid || !puede('viveros') ? '' : '<button type="button" class="btn" data-action="sync-accion" data-valor="Vincular" data-id="' + v.id + '" data-vivero="' + esc(v.nombre) + '">Vincular con BMS</button>') +
+                        (puede('registrar') ? '<button type="button" class="btn btn-blue" data-action="det-capturar" data-modo="riego" data-valor="' + v.id + '">Registrar riego</button>' +
+                        '<button type="button" class="btn btn-primary" data-action="det-capturar" data-modo="apli" data-valor="' + v.id + '">Registrar aplicación</button>' : '') +
                     '</div>'
                 :   '<div class="notice muted">Vivero inactivo: actívalo en Viveros para registrar.</div>') +
+                (puede('exportar') ? '<button type="button" class="btn" data-action="det-exportar" data-valor="' + v.id + '">Descargar Excel</button>' : '') +
             '</header>' +
 
             '<section class="kpis" aria-label="Indicadores del vivero">' +
@@ -847,7 +890,7 @@
 
     function renderRegistros() {
         var f = estado.registros;
-        var lugares = ['Todos'].concat(unicos(D.viveros.map(function (v) { return v.lugar; })));
+        var lugares = ['Todos'].concat(unicos(D.viveros.filter(function (v) { return veLugar(v.lugar); }).map(function (v) { return v.lugar; })));
         var texto = f.texto.trim().toLowerCase();
 
         // SUPABASE: dos consultas (registros_riegos y registros_aplicaciones) con los mismos filtros, unidas aquí
@@ -857,7 +900,7 @@
 
         var todas = lista.filter(function (x) {
             var v = viveroPorId(x.r.vivero_id);
-            if (!v) return false;
+            if (!v || !veLugar(v.lugar)) return false;
             x.v = v;
             x.problema = problemaDe(x);
             x.que = x.t === 'riego' ? 'Riego' : queAplicacion(x.r, v);
@@ -877,6 +920,7 @@
             return a.r.marca_temporal < b.r.marca_temporal ? 1 : -1;
         });
         var conProblema = todas.filter(function (x) { return x.problema; }).length;
+        f.resultado = todas;   // lo que se exporta a Excel
 
         var filas = todas.slice(0, 100).map(function (x) {
             var r = x.r, id = r.submission_id;
@@ -890,8 +934,8 @@
                 (r.anulado ? '<div style="margin-top:4px"><span class="pill err">Anulado</span> <span class="kpi-sub">' + esc(r.motivo_anulacion) +
                     ' · ' + esc(r.anulado_por) + ', ' + ddmm(deISO(r.anulado_en.slice(0, 10))) + ' ' + horaDe(r.anulado_en) + '</span></div>' : '');
             var acciones = r.anulado ? '' :
-                '<button type="button" class="btn btn-sm" data-action="reg-corregir" data-valor="' + id + '">Corregir</button> ' +
-                '<button type="button" class="btn btn-sm" data-action="reg-anular" data-valor="' + id + '">Anular</button>';
+                (puede('corregir') ? '<button type="button" class="btn btn-sm" data-action="reg-corregir" data-valor="' + id + '">Corregir</button> ' : '') +
+                (puede('anular') ? '<button type="button" class="btn btn-sm" data-action="reg-anular" data-valor="' + id + '">Anular</button>' : '');
             return '<tr class="' + (r.anulado ? 'fila-anulada' : x.problema ? 'fila-err' : '') + '">' +
                 '<td style="white-space:nowrap">' + ddmmaaaa(x.fecha) + '</td>' +
                 '<td><a class="mono" href="#/vivero/' + x.v.id + '">' + esc(x.v.nombre) + '</a></td>' +
@@ -904,13 +948,13 @@
         }).join('');
 
         return '' +
-            '<header class="page-head"><div><div class="eyebrow">Registros · datos de ejemplo</div><h1>Historial de registros</h1>' +
+            '<header class="page-head"><div><div class="eyebrow">Registros</div><h1>Historial de registros</h1>' +
                 '<p class="lead">Busca, corrige o anula riegos y aplicaciones. Nada se borra: lo anulado queda tachado con su motivo, deja de contar y no se sube a BMS.</p></div></header>' +
             
                 '<section class="card">' +
                     '<div class="filtros-registros">' +
                         '<label class="field">Vivero<select data-bind="registros.viveroId"><option value="">Todos</option>' +
-                            D.viveros.slice().sort(porNombre).map(function (v) {
+                            D.viveros.filter(function (v) { return veLugar(v.lugar); }).sort(porNombre).map(function (v) {
                                 return '<option value="' + v.id + '"' + (String(v.id) === f.viveroId ? ' selected' : '') + '>' + esc(v.nombre) + '</option>';
                             }).join('') + '</select></label>' +
                         '<label class="field">Lugar<select data-bind="registros.lugar">' + opciones(lugares, f.lugar) + '</select></label>' +
@@ -928,6 +972,7 @@
                             }).join('') + '</div>' +
                             '<button type="button" class="btn btn-filtro" data-action="reg-problemas" aria-pressed="' + f.problemas + '">Solo con problemas' + (conProblema ? ' (' + conProblema + ')' : '') + '</button>' +
                             '<button type="button" class="btn" data-action="reg-limpiar">Limpiar filtros</button>' +
+                            (puede('exportar') ? '<button type="button" class="btn" data-action="reg-exportar"' + (todas.length ? '' : ' disabled') + '>Descargar Excel</button>' : '') +
                         '</div>' +
                         '<span class="kpi-sub">' + todas.length  + ' registro(s)' + (todas.length > 100 ? ' · se muestran los 100 más recientes' : '') + '</span>' +
                     '</div>' +
@@ -1022,7 +1067,7 @@
         var hubo = Object.keys(cambios).some(function (k) { return (r[k] || '') !== (cambios[k] || ''); });
         if (!hubo) return toast ('No hay cambios para guardar', true);
         // SUPABASE: update registro_riegos / registro_aplicaciones set ..., corregido_por, corregido_en; valor_anterior where submission_id = ...
-        r.correcciones = (r.correcciones || []).concat([{ en: marcaAhora(), por: D.usuario.nombre, antes: resumenRegistro(x) }]);
+        r.correcciones = (r.correcciones || []).concat([{ en: marcaAhora(), por: yo.nombre, antes: resumenRegistro(x) }]);
         Object.assign(r, cambios);
         cerrarFormsRegistro();
         toast('Corrección guardada');
@@ -1036,7 +1081,7 @@
         var x = buscarRegistro(f.anulando);
         // SUPABASE: update ... set anulado = true, motivo_anulacion, anulado_en where submission_id = ...
         Object.assign(x.r, { anulado: true, motivo_anulacion: f.motivo + (f.motivoDetalle.trim() ? ' ·' + f.motivoDetalle.trim() : ''),
-                             anulado_por: D.usuario.nombre, anulado_en: marcaAhora() });
+                             anulado_por: yo.nombre, anulado_en: marcaAhora() });
         cerrarFormsRegistro();
         toast('Registro anulado: ya no cuenta en el Panel ni se sube a BMS');
         render();
@@ -1080,7 +1125,7 @@
         return '' +
             '<div class="captura">' + 
                 '<div class="captura-head">' +
-                    '<div><div style="font-size:17px;font-weight:700">Captura en campo</div><small>' + esc(D.usuario.nombre) + ' · el responsable se llena solo</small></div>' +
+                    '<div><div style="font-size:17px;font-weight:700">Captura en campo</div><small>' + esc(yo.nombre) + ' · el responsable se llena solo</small></div>' +
                     red +
                 '</div>' +
                 '<div class="seg" role="group" aria-label="Tipo de registro">' +
@@ -1098,7 +1143,8 @@
                     '<div class="captura-form">' +
                         (v ? cuerpo : '<div class="notice muted">Elige un vivero para continuar.</div>') +
                         (v ? '<label class="field">Observaciones<textarea data-bind="captura.obs" placeholder="Condiciones, notas...">' + esc(c.obs) + '</textarea></label>' : '') +
-                        ( v ? '<button type="button" class="btn-guardar ' + (esRiego ? 'riego' : 'apli') + '" data-action="cap-guardar">' + etiquetaGuardar + '</button>' : '') +
+                        ( v ? '<button type="button" class="btn-guardar ' + (esRiego ? 'riego' : 'apli') + '" data-action="cap-guardar"' + (estado.guardando ? ' disabled' : '') + '>' +
+                            (estado.guardando ? 'Guardando…' : etiquetaGuardar) + '</button>' : '') +
                     '</div>' +
                 '</div>' +
             '</div>' ;
@@ -1171,43 +1217,95 @@
                     '<button type="button" data-action="cap-cambio" data-valor="cambioDosis" aria-pressed="' + c.cambioDosis + '">Dosis</button>' +
                     '<button type="button" data-action="cap-cambio" data-valor="cambioProducto" aria-pressed="' + c.cambioProducto + '">Producto</button>' +
                 '</div></div>' +
-                '<label class="field">Detalle del cambio (opcional)<input type="text" data-bind="captura.cambio" value="' + esc(c.cambio) + '" placeholder="Ej: no se aplicó Vayego"></label>' : '') +
+                (c.cambioDosis ? '<label class="field">Dosis que se aplicó<input type="text" data-bind="captura.dosisAplicada" value="' + esc(c.dosisAplicada) + '" placeholder="Ej: 0.10 L/mz"></label>' : '') +
+                (c.cambioProducto ? '<label class="field">Producto que NO se aplicó<input type="text" data-bind="captura.productoNoAplicado" value="' + esc(c.productoNoAplicado) + '" placeholder="Ej: Winner"></label>' +
+                    '<label class="field">Producto que se aplicó en su lugar (opcional)<input type="text" data-bind="captura.productoAplicado" value="' + esc(c.productoAplicado) + '" placeholder="Ej: Ampligo"></label>' : '') : '') +
             (c.realizado === 'NO' ? '<label class="field">Razón por la cual no se realizó (obligatoria)<select data-bind="captura.razon"><option value="">- Selecciona -</option>' + opciones(cat.razonesAplicacionNo, c.razon) + '</select></label>' : ''); 
     }
 
     function guardarCaptura() {
         var c = estado.captura, v = viveroPorId(c.viveroId), hoyISO = aISO(hoy());
+        if (estado.guardando) return;   // evita el doble toque
         if (!v) return toast('Elige el vivero', true);
+        var tabla, fila;
         if (c.modo === 'riego') {
             if (!c.fecha) return toast('Indica la fecha del riego', true);
             if (c.fecha > hoyISO) return toast('La fecha no puede ser futura', true);
             if (!c.efectivo) return toast('Indica si el riego fue efectivo',true);
             if (c.efectivo === 'SI' && !c.tipoRiego) return toast('Elige el tipo de riego', true);
             if (c.efectivo === 'NO' && !c.razon) return toast('La razón es obligatoria cuando no se regó', true);
-            // SUPABASE: insert en registro_riegos con submission_id (UUID) único.
-            D.registro_riegos.push({ vivero_id: v.id, fecha_riego: c.fecha, riego_efectivo: c.efectivo, tipo_riego: c.tipoRiego,
-                razon_no: c.razon, observaciones: c.obs.trim(), marca_temporal: marcaAhora(), submission_id: nuevoId() });
+            tabla = 'registro_riegos';
+            fila = filaRiegoBD(c, v);
         } else {
+            var parcial = c.realizado === 'PARCIAL' && c.planNum !== 'EXTRA';
             if (!c.planNum) return toast('Elige la aplicación', true);
             if (c.planNum === 'EXTRA' && (!c.extraEtapa || !c.extraProducto.trim())) return toast('Indica etapa y producto de la aplicación extra', true);
             if (!c.realizado) return toast('Indica si se realizó',true);
             if (c.realizado !== 'NO' && !c.fechaReal) return toast('Indica la fecha real', true);
             if (c.realizado !== 'NO' && c.fechaReal > hoyISO) return toast('La fecha no puede ser futura', true);
-            if (c.realizado === 'PARCIAL' && c.planNum !== 'EXTRA' && !c.cambioDosis && !c.cambioProducto) return toast('Indica si  cambió la dosis, el producto o los dos', true);
+            if (parcial && !c.cambioDosis && !c.cambioProducto) return toast('Indica si cambió la dosis, el producto o los dos', true);
+            if (parcial && c.cambioDosis && !c.dosisAplicada.trim()) return toast('Escribe la dosis que se aplicó', true);
+            if (parcial && c.cambioProducto && !c.productoNoAplicado.trim()) return toast('Escribe qué producto no se aplicó', true);
             if (c.realizado === 'NO' && !c.razon) return toast('La razón es obligatoria cuando no se realizó', true);
-            //SUPABASE: insert en registro_aplicaciones con submission_id (UUID) único
-            D.registro_aplicaciones.push({ vivero_id: v.id, num_aplicacion: String(c.planNum), realizado: c.realizado,
-                fecha_real: c.realizado === 'NO' ? null : c.fechaReal, razon_no: c.realizado === 'NO' ? c.razon : '',
-                cambio: c.realizado === 'PARCIAL' && c.planNum !== 'EXTRA' ? textoCambio(c) : '', observaciones: c.obs.trim(),
-                extra_etapa: c.planNum === 'EXTRA' ? c.extraEtapa : '', extra_producto: c.planNum === 'EXTRA' ? c.extraProducto.trim() : '',
-                extra_dosis: c.planNum === 'EXTRA' ? c.extraDosis.trim() : '', marca_temporal: marcaAhora(), submission_id: nuevoId() });
+            tabla = 'registro_aplicaciones';
+            fila = filaAplicacionBD(c, v);
         }
-        if (!estado.enLinea) D.pendientesEnvio++;
-        toast(estado.enLinea ? 'Registro guardado' : 'Guardado en el dispositivo; se enviará al volver la señal');
-        // Se limpia TODO, incluido el vivero, para que no se repita el mismo registro por accidente.
-        estado.captura = nuevaCaptura(c.modo);
+        estado.guardando = true;
         render();
-        window.scrollTo(0, 0);
+        // SUPABASE: insert con el submission_id del formulario. Si se reintenta, no se duplica.
+        SB.cliente.from(tabla).insert(fila).select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error && res.error.code === '23505') {
+                toast('Este registro ya estaba guardado');
+            } else if (res.error) {
+                render();
+                var sinSenal = !navigator.onLine || /fetch|network/i.test(res.error.message);
+                return toast(sinSenal ? 'Sin señal: el registro NO se guardó. Intenta de nuevo cuando tengas conexión'
+                                      : 'No se guardó: ' + res.error.message, true);
+            } else {
+                (tabla === 'registro_riegos' ? D.registro_riegos : D.registro_aplicaciones)
+                    .push(tabla === 'registro_riegos' ? SB.mapRiego(res.data) : SB.mapAplicacion(res.data));
+                toast('Registro guardado');
+            }
+            // Se limpia TODO, incluido el vivero, para que no se repita el mismo registro por accidente.
+            estado.captura = nuevaCaptura(c.modo);
+            render();
+            window.scrollTo(0, 0);
+        });
+    }
+
+    // Fila para registro_riegos, con los nombres de columna reales
+    function filaRiegoBD(c, v) {
+        return {
+            submission_id: c.submissionId, marca_temporal: marcaAhora(), vivero_id: v.id, temporada: v.temporada, lugar: v.lugar,
+            fecha_riego: c.fecha, riego_efectivo: c.efectivo,
+            tipo_riego: c.efectivo === 'SI' ? c.tipoRiego : null, razon_no: c.efectivo === 'NO' ? c.razon : null,
+            responsable: yo.nombre, observaciones: c.obs.trim() || null
+        };
+    }
+
+    // Fila para registro_aplicaciones: guarda también una copia del plan, como la bitácora actual
+    function filaAplicacionBD(c, v) {
+        var extra = c.planNum === 'EXTRA', parcial = c.realizado === 'PARCIAL' && !extra;
+        var plan = planVigente('aplicaciones', v.lugar, v.temporada), s = deISO(v.fecha_siembra);
+        var f = !extra && plan ? plan.filas.filter(function (x) { return String(x.num) === String(c.planNum); })[0] : null;
+        var ventana = f ? (f.dds_inicio === f.dds_fin ? ddmm(sumarDias(s, f.dds_inicio))
+                                                      : ddmm(sumarDias(s, f.dds_inicio)) + ' – ' + ddmm(sumarDias(s, f.dds_fin))) : null;
+        return {
+            submission_id: c.submissionId, marca_temporal: marcaAhora(), vivero_id: v.id, temporada: v.temporada, lugar: v.lugar,
+            num_aplicacion: String(c.planNum),
+            dds_ventana: f ? f.dds_ventana : null, etapa: f ? f.etapa : null, categoria: f ? f.categoria : null,
+            producto_plan: f ? f.producto : null, dosis_plan: f ? f.dosis : null, ventana_programada: ventana,
+            realizado: c.realizado, fecha_real: c.realizado === 'NO' ? null : c.fechaReal,
+            cambio_algo: parcial ? (c.cambioDosis && c.cambioProducto ? 'DOSIS Y PRODUCTO' : c.cambioDosis ? 'DOSIS' : 'PRODUCTO') : null,
+            dosis_aplicada: parcial && c.cambioDosis ? c.dosisAplicada.trim() : null,
+            producto_no_aplicado: parcial && c.cambioProducto ? c.productoNoAplicado.trim() : null,
+            producto_aplicado: parcial && c.cambioProducto ? (c.productoAplicado.trim() || null) : null,
+            razon_no: c.realizado === 'NO' ? c.razon : null,
+            responsable: yo.nombre, observaciones: c.obs.trim() || null,
+            etapa_extra: extra ? c.extraEtapa : null, producto_extra: extra ? c.extraProducto.trim() : null,
+            dosis_extra: extra ? (c.extraDosis.trim() || null) : null
+        };
     }
     function textoCambio(c) {
         var que = [];
@@ -1220,10 +1318,261 @@
         return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2);
     }
 
+    // --------------------------------------------------
+    // PANTALLA 8 · USUARIOS Y ROLES (#/usuarios) — solo con el permiso "usuarios"
+    // Alta de usuarios, su rol y sus lugares; agregar y quitar roles y cambiar sus permisos.
+    // --------------------------------------------------
+    function todosLosLugares() { return unicos(D.viveros.map(function (v) { return v.lugar; })); }
+    function nuevoUsuarioForm() { return { nombre: '', correo: '', rol: D.roles.length ? D.roles[0].id : '', lugares: [] }; }
+    function alternar(lista, valor) { var i = lista.indexOf(valor); if (i >= 0) lista.splice(i, 1); else lista.push(valor); }
+
+    function renderUsuarios() {
+        var f = estado.usuarios, lugares = todosLosLugares();
+        function chipsLugares(sel, accion, id) {
+            return '<div class="chips chips-sm">' + lugares.map(function (l) {
+                return '<button type="button" data-action="' + accion + '" data-id="' + (id || '') + '" data-valor="' + esc(l) + '" aria-pressed="' + (sel.indexOf(l) >= 0) + '">' + esc(l) + '</button>';
+            }).join('') + '</div>';
+        }
+        function opcionesRol(sel) {
+            return D.roles.map(function (r) { return '<option value="' + esc(r.id) + '"' + (r.id === sel ? ' selected' : '') + '>' + esc(r.nombre) + '</option>'; }).join('');
+        }
+
+        var form = f.form ? '<section class="card form-vivero">' +
+            '<div class="card-head"><h2>Nuevo usuario</h2><button type="button" class="btn btn-sm" data-action="usr-cancelar">Cancelar</button></div>' +
+            '<div class="grid-form">' +
+                '<label class="field">Nombre<input type="text" data-bind="usuarios.form.nombre" value="' + esc(f.form.nombre) + '" autocomplete="off"></label>' +
+                '<label class="field">Correo<input type="text" data-bind="usuarios.form.correo" value="' + esc(f.form.correo) + '" placeholder="correo@ejemplo.org" autocomplete="off"></label>' +
+                '<label class="field">Rol<select data-bind="usuarios.form.rol">' + opcionesRol(f.form.rol) + '</select></label>' +
+                '<div class="field ancho">Lugares' + chipsLugares(f.form.lugares, 'usr-form-lugar') + '</div>' +
+            '</div>' +
+            '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="usr-guardar">Crear usuario</button></div>' +
+            '<div class="kpi-sub">En la versión final se le envía una invitación por correo para que cree su contraseña.</div>' +
+        '</section>' : '';
+
+        var tablaUsuarios = '<div class="table-wrap"><table style="min-width:760px"><thead><tr><th>Usuario</th><th>Rol</th><th>Lugares</th><th><span class="oculto">Estado</span></th></tr></thead><tbody>' +
+            D.usuarios.map(function (u) {
+                var r = rolPorId(u.rol), todos = r && r.permisos.indexOf('todos_lugares') >= 0;
+                return '<tr' + (u.activo ? '' : ' class="fila-inactiva"') + '>' +
+                    '<td><b>' + esc(u.nombre) + '</b>' + (u.id === yo.id ? ' <span class="pill info">Tú</span>' : '') +
+                        (u.activo ? '' : ' <span class="pill warn">Inactivo</span>') + '<div class="kpi-sub">' + esc(u.correo) + '</div></td>' +
+                    '<td><select data-action="usr-rol" data-id="' + u.id + '" aria-label="Rol de ' + esc(u.nombre) + '">' + opcionesRol(u.rol) + '</select></td>' +
+                    '<td>' + (todos ? '<span class="kpi-sub">Todos, por su rol</span>' : chipsLugares(u.lugares, 'usr-lugar', u.id)) + '</td>' +
+                    '<td style="text-align:right"><button type="button" class="btn btn-sm" data-action="usr-activo" data-id="' + u.id + '">' + (u.activo ? 'Desactivar' : 'Activar') + '</button></td></tr>';
+            }).join('') + '</tbody></table></div>';
+
+        var tablaRoles = '<div class="table-wrap"><table style="min-width:' + (300 + D.roles.length * 150) + 'px"><thead><tr><th>Permiso</th>' +
+            D.roles.map(function (r) {
+                var usan = D.usuarios.filter(function (u) { return u.rol === r.id; }).length;
+                return '<th style="text-align:center">' + esc(r.nombre) +
+                    '<div class="kpi-sub" style="text-transform:none;letter-spacing:0;font-weight:400">' + usan + ' usuario(s)</div>' +
+                    (r.fijo ? '' : '<button type="button" class="btn btn-sm" data-action="rol-quitar" data-valor="' + esc(r.id) + '">Quitar</button>') + '</th>';
+            }).join('') + '</tr></thead><tbody>' +
+            '<tr><td>Ver Panel, Detalle y Registros</td>' + D.roles.map(function () { return '<td style="text-align:center"><span class="kpi-sub">Siempre</span></td>'; }).join('') + '</tr>' +
+            PERMISOS.map(function (p) {
+                return '<tr><td>' + esc(p.nombre) + '</td>' + D.roles.map(function (r) {
+                    var tiene = r.permisos.indexOf(p.id) >= 0;
+                    return '<td style="text-align:center"><button type="button" class="chk" data-action="rol-permiso" data-id="' + esc(r.id) + '" data-valor="' + p.id + '" aria-pressed="' + tiene + '"' +
+                        (r.fijo ? ' disabled title="El rol Administrador siempre tiene todos los permisos"' : '') + ' aria-label="' + esc(p.nombre + ' · ' + r.nombre) + '">' + (tiene ? '✓' : '') + '</button></td>';
+                }).join('') + '</tr>';
+            }).join('') + '</tbody></table></div>';
+
+        return '' +
+            '<header class="page-head"><div><div class="eyebrow">Usuarios</div><h1>Usuarios y roles</h1>' +
+                '<p class="lead">Da de alta a cada persona con su rol y sus lugares. Los permisos de cada rol se cambian aquí mismo; el rol Administrador siempre los tiene todos.</p></div>' +
+                '<button type="button" class="btn btn-primary" data-action="usr-nuevo">+ Nuevo usuario</button></header>' +
+            form +
+            '<section class="card"><div class="card-head"><h2>Usuarios</h2><span class="kpi-sub">' + D.usuarios.length + ' usuario(s)</span></div>' + tablaUsuarios + '</section>' +
+            '<section class="card"><div class="card-head"><h2>Roles y permisos</h2>' +
+                '<div class="field-inline" style="align-items:flex-end"><label class="field">Nuevo rol<input type="text" data-bind="usuarios.nuevoRol" value="' + esc(f.nuevoRol) + '" placeholder="Ej: Solo lectura"></label>' +
+                '<button type="button" class="btn" data-action="rol-agregar">Agregar rol</button></div></div>' +
+                tablaRoles +
+                '<div class="kpi-sub">Un rol solo se puede quitar cuando ningún usuario lo tiene. Los cambios aplican de inmediato a todos los usuarios con ese rol.</div>' +
+            '</section>';
+    }
+
+    function guardarUsuario() {
+        var fu = estado.usuarios.form, nombre = fu.nombre.trim(), correo = fu.correo.trim().toLowerCase();
+        if (!nombre) return toast('Escribe el nombre', true);
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(correo)) return toast('Escribe un correo válido', true);
+        if (D.usuarios.some(function (u) { return u.correo.toLowerCase() === correo; })) return toast('Ya existe un usuario con ese correo', true);
+        var r = rolPorId(fu.rol);
+        if (!r) return toast('Elige el rol', true);
+        if (!fu.lugares.length && r.permisos.indexOf('todos_lugares') < 0) return toast('Elige al menos un lugar', true);
+        // SUPABASE: invitación con Auth (desde una Edge Function) + insert en perfiles
+        D.usuarios.push({ id: D.usuarios.reduce(function (m, u) { return Math.max(m, u.id); }, 0) + 1,
+            nombre: nombre, correo: correo, rol: r.id, lugares: fu.lugares.slice(), activo: true });
+        estado.usuarios.form = null;
+        toast('Usuario creado · en la versión final le llega una invitación por correo');
+        render();
+    }
+
+    function cambiarRolUsuario(id, rolId) {
+        var u = usuarioPorId(id), r = rolPorId(rolId);
+        if (u.id === yo.id && r.permisos.indexOf('usuarios') < 0) { toast('No puedes quitarte a ti mismo el acceso a Usuarios', true); return render(); }
+        // SUPABASE: update perfiles set rol = ... where user_id = ...
+        u.rol = r.id;
+        toast('Ahora ' + u.nombre + ' es ' + r.nombre);
+        render();
+    }
+
+    function cambiarPermiso(rolId, permiso) {
+        var r = rolPorId(rolId);
+        if (!r || r.fijo) return;
+        var i = r.permisos.indexOf(permiso);
+        if (i >= 0 && permiso === 'usuarios' && r.id === yo.rol) return toast('No puedes quitarle a tu propio rol el acceso a Usuarios', true);
+        // SUPABASE: update roles set permisos = ... (las reglas RLS leen estos permisos)
+        if (i >= 0) r.permisos.splice(i, 1); else r.permisos.push(permiso);
+        render();
+    }
+
+    function agregarRol() {
+        var nombre = estado.usuarios.nuevoRol.trim();
+        if (!nombre) return toast('Escribe el nombre del rol', true);
+        if (D.roles.some(function (r) { return r.nombre.toLowerCase() === nombre.toLowerCase(); })) return toast('Ya existe un rol con ese nombre', true);
+        // id sin tildes ni espacios, ej. "Solo lectura" -> "solo_lectura"
+        var id = nombre.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+        if (!id || rolPorId(id)) id = 'rol_' + Date.now();
+        // SUPABASE: insert into roles (id, nombre, permisos)
+        D.roles.push({ id: id, nombre: nombre, permisos: [] });
+        estado.usuarios.nuevoRol = '';
+        toast('Rol "' + nombre + '" creado sin permisos: marca lo que puede hacer');
+        render();
+    }
+
+    function quitarRol(id) {
+        var r = rolPorId(id);
+        if (!r || r.fijo) return;
+        var usan = D.usuarios.filter(function (u) { return u.rol === id; }).length;
+        if (usan) return toast('No se puede quitar: ' + usan + ' usuario(s) tienen este rol. Cámbiales el rol primero', true);
+        // SUPABASE: delete from roles where id = ...
+        D.roles.splice(D.roles.indexOf(r), 1);
+        toast('Rol "' + r.nombre + '" quitado');
+        render();
+    }
+
+    // Barra lateral: usuario actual y selector "Probar como" (solo para el diseño)
+    function pintarUsuario() {
+        document.getElementById('usuarioNombre').textContent = yo.nombre;
+        document.getElementById('usuarioRol').textContent = nombreRol(yo);
+    }
+
+    // --------------------------------------------------
+    // EXPORTAR A EXCEL (B.8) — permiso "exportar"
+    // Usa SheetJS (XLSX), que se carga en index.html.
+    // --------------------------------------------------
+    // Las fechas se guardan como número de día de Excel (días desde el 30/12/1899) y se les pone
+    // formato dd/mm/aaaa. Así no se corren un día por la zona horaria.
+    var COLUMNAS_FECHA = ['Fecha', 'Fecha real', 'Registrado', 'Desde', 'Hasta'];
+    function fechaExcel(iso) {
+        if (!iso) return null;
+        var p = String(iso).slice(0, 10).split('-');
+        return (Date.UTC(+p[0], +p[1] - 1, +p[2]) - Date.UTC(1899, 11, 30)) / 86400000;
+    }
+
+    // Columnas que comparten riegos y aplicaciones: cuándo se registró y si está anulado o corregido
+    function columnasComunes(r) {
+        return {
+            'Registrado': fechaExcel(r.marca_temporal),
+            'Hora': horaDe(r.marca_temporal),
+            'Estado': r.anulado ? 'Anulado' : 'Vigente',
+            'Motivo de anulación': r.motivo_anulacion || '',
+            'Correcciones': (r.correcciones || []).map(function (c) {
+                return ddmm(deISO(c.en.slice(0, 10))) + ' ' + c.por + ', antes: ' + c.antes;
+            }).join(' | ')
+        };
+    }
+    function filaExcelRiego(r, v) {
+        return Object.assign({
+            'Fecha': fechaExcel(r.fecha_riego), 'Vivero': v.nombre, 'Lugar': v.lugar, 'Temporada': v.temporada,
+            '¿Efectivo?': r.riego_efectivo === 'SI' ? 'Sí' : 'No', 'Tipo de riego': r.tipo_riego || '',
+            'Razón (si no se regó)': r.razon_no || '', 'Observaciones': r.observaciones || ''
+        }, columnasComunes(r));
+    }
+    function filaExcelAplicacion(r, v) {
+        var extra = r.num_aplicacion === 'EXTRA', plan = planVigente('aplicaciones', v.lugar, v.temporada);
+        var f = !extra && plan ? plan.filas.filter(function (x) { return String(x.num) === r.num_aplicacion; })[0] : null;
+        return Object.assign({
+            'Fecha real': fechaExcel(r.fecha_real), 'Vivero': v.nombre, 'Lugar': v.lugar, 'Temporada': v.temporada,
+            'Aplicación': extra ? 'Extra' : Number(r.num_aplicacion),
+            'Producto': extra ? (r.extra_producto || '') : (f ? f.producto : ''),
+            'Dosis': extra ? (r.extra_dosis || '') : (f ? f.dosis : ''),
+            'Etapa (extra)': r.extra_etapa || '',
+            '¿Se realizó?': { SI: 'Sí', PARCIAL: 'Parcial', NO: 'No' }[r.realizado],
+            'Qué cambió (Parcial)': r.cambio || '', 'Razón (si no se realizó)': r.razon_no || '',
+            'Observaciones': r.observaciones || ''
+        }, columnasComunes(r));
+    }
+
+    // Arma el libro con una hoja por cada {nombre, filas} y lo descarga
+    function descargarExcel(archivo, hojas) {
+        if (!window.XLSX) return toast('No se pudo cargar la herramienta de Excel. Revisa la conexión e intenta de nuevo', true);
+        var libro = XLSX.utils.book_new();
+        hojas.forEach(function (h) {
+            var filas = h.filas.length ? h.filas : [{ 'Sin registros': '' }];
+            var hoja = XLSX.utils.json_to_sheet(filas);
+            var rango = XLSX.utils.decode_range(hoja['!ref']);
+            // Formato de fecha en las columnas de fecha
+            for (var c = rango.s.c; c <= rango.e.c; c++) {
+                var titulo = hoja[XLSX.utils.encode_cell({ r: 0, c: c })];
+                if (!titulo || COLUMNAS_FECHA.indexOf(titulo.v) < 0) continue;
+                for (var r = 1; r <= rango.e.r; r++) {
+                    var celda = hoja[XLSX.utils.encode_cell({ r: r, c: c })];
+                    if (celda && celda.t === 'n') celda.z = 'dd/mm/yyyy';
+                }
+            }
+            // Ancho de cada columna según su texto más largo (máximo 60)
+            hoja['!cols'] = Object.keys(filas[0]).map(function (k) {
+                var largo = filas.reduce(function (m, fila) {
+                    var x = fila[k];
+                    return Math.max(m, COLUMNAS_FECHA.indexOf(k) >= 0 ? 10 : String(x == null ? '' : x).length);
+                }, k.length);
+                return { wch: Math.min(largo + 2, 60) };
+            });
+            hoja['!autofilter'] = { ref: hoja['!ref'] };   // filtros en la fila de títulos
+            XLSX.utils.book_append_sheet(libro, hoja, h.nombre);
+        });
+        XLSX.writeFile(libro, archivo);
+    }
+
+    // Registros: exporta TODO lo que cumple los filtros (no solo los 100 que se ven en pantalla)
+    function exportarRegistros() {
+        var lista = estado.registros.resultado || [];
+        if (!lista.length) return toast('No hay registros con estos filtros', true);
+        var riegos = lista.filter(function (x) { return x.t === 'riego'; }).map(function (x) { return filaExcelRiego(x.r, x.v); });
+        var aplis = lista.filter(function (x) { return x.t === 'apli'; }).map(function (x) { return filaExcelAplicacion(x.r, x.v); });
+        var hojas = [];
+        if (estado.registros.tipo !== 'apli') hojas.push({ nombre: 'Riegos', filas: riegos });
+        if (estado.registros.tipo !== 'riego') hojas.push({ nombre: 'Aplicaciones', filas: aplis });
+        descargarExcel('registros_bitacora_' + aISO(hoy()) + '.xlsx', hojas);
+        toast('Excel descargado: ' + riegos.length + ' riegos y ' + aplis.length + ' aplicaciones');
+    }
+
+    // Detalle: avance contra el plan + todo el historial del vivero (anulados incluidos, marcados)
+    function exportarVivero(id) {
+        var v = viveroPorId(id), siembra = deISO(v.fecha_siembra);
+        function masReciente(a, b) { return a.marca_temporal < b.marca_temporal ? 1 : -1; }
+        var txt = { hecha: 'Hecha', parcial: 'Parcial', no: 'No realizada', atrasada: 'Atrasada', ventana: 'En ventana', proxima: 'Próxima' };
+        var avance = avancePlan(v).map(function (x) {
+            return {
+                '#': x.f.num, 'Producto': x.f.producto, 'Dosis': x.f.dosis, 'Etapa': x.f.etapa, 'Ventana (DDS)': x.f.dds_ventana,
+                'Desde': fechaExcel(aISO(sumarDias(siembra, x.f.dds_inicio))), 'Hasta': fechaExcel(aISO(sumarDias(siembra, x.f.dds_fin))),
+                'Opcional': /opc/i.test(x.f.observacion) ? 'Sí' : '', 'Estado': txt[x.est],
+                'Fecha real': x.reg ? fechaExcel(x.reg.fecha_real) : null
+            };
+        });
+        var riegos = D.registro_riegos.filter(function (r) { return r.vivero_id === v.id; }).sort(masReciente)
+            .map(function (r) { return filaExcelRiego(r, v); });
+        var aplis = D.registro_aplicaciones.filter(function (r) { return r.vivero_id === v.id; }).sort(masReciente)
+            .map(function (r) { return filaExcelAplicacion(r, v); });
+        descargarExcel('vivero_' + v.nombre.replace(/[^\w-]+/g, '_') + '_' + aISO(hoy()) + '.xlsx',
+            [{ nombre: 'Avance del plan', filas: avance }, { nombre: 'Riegos', filas: riegos }, { nombre: 'Aplicaciones', filas: aplis }]);
+        toast('Excel de ' + v.nombre + ' descargado');
+    }
+
     //-------------------------------------------------------------
     // NAVEGACIÓN Y EVENTOS
     //-------------------------------------------------------------
-    var rutas  = { panel: renderPanel, planes: renderPlanes, sync: renderSync, captura: renderCaptura, viveros: renderViveros, vivero: renderDetalleVivero, registros: renderRegistros };
+    var rutas  = { panel: renderPanel, planes: renderPlanes, sync: renderSync, captura: renderCaptura, viveros: renderViveros, vivero: renderDetalleVivero, registros: renderRegistros, usuarios: renderUsuarios };
     // El hash puede traer un id: #/vivero/21 -> ruta "vivero", id 21
     function partesRuta() { return (location.hash || '').replace(/^#\/?/, '').split('/'); }
     function rutaActual() {
@@ -1233,13 +1582,19 @@
     function idDeRuta() { var id = partesRuta()[1]; return id ? Number(id) : null; }
 
     function render() {
-        var r = rutaActual();
-        vista.innerHTML = rutas[r]();
+        var r = rutaActual(), permiso = PERMISO_RUTA[r];
+        // Si el rol no tiene permiso para esta pantalla, se avisa en lugar de mostrarla
+        vista.innerHTML = permiso && !puede(permiso)
+            ? '<div class="notice warn">Tu rol (' + esc(nombreRol(yo)) + ') no tiene acceso a esta pantalla. <a href="#/panel">Ir al Panel</a></div>'
+            : rutas[r]();
         document.querySelectorAll('.nav-links a').forEach(function (a) {
+            var p = PERMISO_RUTA[a.getAttribute('data-route')];
+            a.classList.toggle('oculto', !!p && !puede(p));
             var activo = a.getAttribute('data-route') === (r === 'vivero' ? 'viveros' : r);
             a.classList.toggle('activo', activo);
             if (activo) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
         });
+        pintarUsuario();
         enlazarDropzone();
     }
 
@@ -1249,12 +1604,17 @@
         obj[partes[partes.length - 1]] = valor;
     }
 
+    var PENDIENTES_FASE2 = ['reg-guardar', 'reg-confirmar-anular', 'viv-guardar', 'viv-activo', 'plan-publicar', 'plan-borrador',
+        'usr-guardar', 'usr-lugar', 'usr-activo', 'rol-permiso', 'rol-agregar', 'rol-quitar', 'sync-ahora'];
+
     //clics
     vista.addEventListener('click', function (e) {
         var el = e.target.closest('[data-action]');
         if (!el || el.tagName === 'INPUT') return;
         var acc = el.getAttribute('data-action'), val = el.getAttribute('data-valor');
         var c = estado.captura;
+        // Fase 1: estas acciones todavía no guardan en Supabase
+        if (PENDIENTES_FASE2.indexOf(acc) >= 0) return toast('Esto todavía no se guarda en Supabase: llega en la fase 2', true);
         switch (acc) {
             case 'plan-tipo' : estado.planes.tipo = val; estado.planes.archivo = null; estado.planes.filas = null; render(); break;
             case 'plan-ejemplo': e.preventDefault(); cargarArchivoPlan(); break;
@@ -1295,7 +1655,8 @@
                 var campo = el.getAttribute('data-campo');
                 c[campo] = val;
                 if (campo === 'efectivo') { c.tipoRiego = ''; c.razon = ''; }
-                if (campo === 'realizado') { c.razon = ''; c.cambio = ''; c.cambioDosis = false; c.cambioProducto = false; }
+                if (campo === 'realizado') { c.razon = ''; c.cambio = ''; c.cambioDosis = false; c.cambioProducto = false;
+                                             c.dosisAplicada = ''; c.productoNoAplicado = ''; c.productoAplicado = ''; }
                 render(); break;
             case 'cap-cambio': c[val] = !c[val]; render(); break;
             case 'cap-guardar': guardarCaptura(); break;
@@ -1314,6 +1675,25 @@
                 render(); break;
             case 'reg-cambio': estado.registros.form[val] = !estado.registros.form[val]; render(); break;
             case 'reg-guardar': guardarCorreccion(); break;
+            case 'reg-exportar': exportarRegistros(); break;
+            case 'det-exportar': exportarVivero(Number(val)); break;
+            case 'usr-nuevo': estado.usuarios.form = nuevoUsuarioForm(); render(); window.scrollTo(0, 0); break;
+            case 'usr-cancelar': estado.usuarios.form = null; render(); break;
+            case 'usr-guardar': guardarUsuario(); break;
+            case 'usr-form-lugar': alternar(estado.usuarios.form.lugares, val); render(); break;
+            case 'usr-lugar':
+                // SUPABASE: update perfiles set lugares = ... where user_id = ...
+                alternar(usuarioPorId(Number(el.getAttribute('data-id'))).lugares, val); render(); break;
+            case 'usr-activo':
+                var ua = usuarioPorId(Number(el.getAttribute('data-id')));
+                if (ua.id === yo.id) { toast('No puedes desactivarte a ti mismo', true); break; }
+                // SUPABASE: update perfiles set activo = not activo (un usuario inactivo ya no puede entrar)
+                ua.activo = !ua.activo;
+                toast(ua.activo ? ua.nombre + ' puede volver a entrar' : ua.nombre + ' ya no puede entrar');
+                render(); break;
+            case 'rol-permiso': cambiarPermiso(el.getAttribute('data-id'), val); break;
+            case 'rol-agregar': agregarRol(); break;
+            case 'rol-quitar': quitarRol(val); break;
             case 'reg-confirmar-anular': confirmarAnulacion(); break;
             case 'reg-ver-vivero':
                 // Desde el detalle de un vivero: abre Registros filtrado por ese vivero desde su siembra
@@ -1347,6 +1727,7 @@
     vista.addEventListener('change', function (e) {
         var el = e.target;
         if (el.getAttribute('data-action') === 'plan-archivo' && el.files && el.files[0]) { cargarArchivoPlan(el.files[0].name); return; }
+        if (el.getAttribute('data-action') === 'usr-rol') { render(); toast('Esto todavía no se guarda en Supabase: llega en la fase 2', true); return; }
         var b = el.getAttribute('data-bind');
         if (!b) return;
         asignar(b, el.value);
@@ -1379,7 +1760,6 @@
     window.addEventListener('offline', function () { estado.enLinea = false; if (rutaActual() === 'captura') render(); });
     window.addEventListener('hashchange', function () { render(); vista.focus(); window.scrollTo(0, 0); });
 
-    document.getElementById('usuarioNombre').textContent = D.usuario.nombre;
-    document.getElementById('usuarioRol').textContent = D.usuario.rol;
+    document.getElementById('btnSalir').addEventListener('click', function () { SB.salir(); });
     render();  
 })();

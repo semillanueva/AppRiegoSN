@@ -83,6 +83,7 @@ button:disabled {cursor: not-allowed; }
 .nav-user-name { font-size: 14px; font-weight: 600; }
 .nav-user-rol { font-size: 13px; color: var(--nav-sub); }
 
+
 .view {
     flex: 999 1 560px;
     min-width: 0;
@@ -98,7 +99,9 @@ button:disabled {cursor: not-allowed; }
     .sidebar { max-width: none; min-width: 0; flex-basis: 100%; padding: 14px 16px; gap: 10px; }
     .nav-links { flex-direction: row; overflow-x: auto; gap: 6px; }
     .nav-links a { white-space: nowrap; }
-    .nav-user { display: none; }
+    .nav-user { margin-top: 0; padding-top: 10px; }
+    .nav-user-name, .nav-user-rol { display: none; }
+    .nav-salir { margin-top: 0; }
     .view { padding: 20px 16px 40px; }
 }
 
@@ -333,7 +336,7 @@ tr.fila-inactiva td { color: var(--muted); background: var(--surface-soft); }
 .plan-linea small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
 .plan-linea > .hoy {
     display: block; border-top: 2px solid var(--blue); color: var(--blue);
-    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 4x 0;
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 4px 0;
 }
 
 /* Riegos del vivero: semanas de 7 días */
@@ -356,6 +359,31 @@ tr.fila-form td { padding: 0; border-top: 0; }
 .btn-rojo { background: var(--cell-no); border-color: var(--cell-no); color: #FFF; }
 .btn-rojo:hover { background: #7E1515; border-color: #7E1515; color: #FFF; }
 .btn-filtro[aria-pressed=true] { background: var(--err-bg); border-color: var(--err-fg); color: var(--err-fg); }
+
+/*-------------------- Pantalla Usuarios ------------------------- */
+.chips.chips-sm button { min-height: 34px; padding: 0 12px; font-size: 13px; }
+.chk {
+    width: 40px; min-height: 36px; border-radius: 8px;
+    border: 1px solid var(--input-line); background: var(--surface);
+    color: var(--green); font-size: 16px; font-weight: 700;
+}
+.chk[aria-pressed=true] { background: var(--ok-bg); border-color: var(--green); }
+.chk:disabled { opacity: .6; }
+td select { min-height: 38px; padding: 6px 8px; font-size: 14px; }
+
+/*-------------------- Entrada (iniciiar sesión) ------------------------- */
+.sin-sesion .sidebar { display: none; }
+.entrada { min-height: 70vh; display: flex; align-items: center; justify-content: center; }
+.entrada .card { width: 100%; max-width: 380px; }
+input[type=email], input[type=password] {
+    font-size: 15px; padding: 10px 12px; min-height: 44px; width: 100%;
+    border: 1px solid var(--input-line); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink);
+}
+.nav-salir {
+    margin-top: 12px; min-height: 36px; padding: 0 14px; border-radius: var(--radius-sm);
+    border: 1px solid var(--green-nav-line); background: var(--green-nav); color: #FFF; font-size: 13px; font-weight: 600;
+}
+.btn-guardar:disabled { opacity: .7; cursor: wait;}
 
 /* ------------------- Toast ------------------- */
 .toast {
