@@ -1407,8 +1407,9 @@
                 '<label class="field">Rol<select data-bind="usuarios.form.rol">' + opcionesRol(f.form.rol) + '</select></label>' +
                 '<div class="field ancho">Lugares' + chipsLugares(f.form.lugares, 'usr-form-lugar') + '</div>' +
             '</div>' +
-            '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="usr-guardar">Crear usuario</button></div>' +
-            '<div class="kpi-sub">En la versión final se le envía una invitación por correo para que cree su contraseña.</div>' +
+            '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="usr-guardar"' + (estado.guardando ? ' disabled' : '') + '>' +
+                (estado.guardando ? 'Enviando invitación…' : 'Crear usuario') + '</button></div>' +
+            '<div class="kpi-sub">Le llega una invitación por correo para que cree su contraseña.</div>' +
         '</section>' : '';
 
         var tablaUsuarios = '<div class="table-wrap"><table style="min-width:760px"><thead><tr><th>Usuario</th><th>Rol</th><th>Lugares</th><th><span class="oculto">Estado</span></th></tr></thead><tbody>' +
@@ -1452,7 +1453,20 @@
             '</section>';
     }
 
+    // Perfil de Supabase -> forma que usa la pantalla
+    function perfilApp(p) {
+        return { id: p.user_id, nombre: p.nombre, correo: p.correo, rol: p.rol, lugares: p.lugares || [], activo: p.activo };
+    }
+    // Mensaje de error que manda la Edge Function (viene dentro de la respuesta)
+    function mensajeFuncion(err) {
+        if (err && err.context && typeof err.context.json === 'function') {
+            return err.context.json().then(function (j) { return (j && j.error) || err.message; }, function () { return err.message; });
+        }
+        return Promise.resolve(err && err.message || 'Error desconocido');
+    }
+
     function guardarUsuario() {
+        if (estado.guardando) return;   // evita el doble toque
         var fu = estado.usuarios.form, nombre = fu.nombre.trim(), correo = fu.correo.trim().toLowerCase();
         if (!nombre) return toast('Escribe el nombre', true);
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(correo)) return toast('Escribe un correo válido', true);
@@ -1460,56 +1474,108 @@
         var r = rolPorId(fu.rol);
         if (!r) return toast('Elige el rol', true);
         if (!fu.lugares.length && r.permisos.indexOf('todos_lugares') < 0) return toast('Elige al menos un lugar', true);
-        // SUPABASE: invitación con Auth (desde una Edge Function) + insert en perfiles
-        D.usuarios.push({ id: D.usuarios.reduce(function (m, u) { return Math.max(m, u.id); }, 0) + 1,
-            nombre: nombre, correo: correo, rol: r.id, lugares: fu.lugares.slice(), activo: true });
-        estado.usuarios.form = null;
-        toast('Usuario creado · en la versión final le llega una invitación por correo');
+        estado.guardando = true;
         render();
+        // SUPABASE: la Edge Function "invitar-usuario" manda la invitación y crea el perfil (usa la secret key, que no va en la app)
+        SB.cliente.functions.invoke('invitar-usuario', { body: { nombre: nombre, correo: correo, rol: r.id, lugares: fu.lugares.slice() } })
+            .then(function (res) {
+                if (res.error) return mensajeFuncion(res.error).then(function (m) {
+                    estado.guardando = false; render(); toast('No se creó: ' + m, true);
+                });
+                estado.guardando = false;
+                D.usuarios.push(perfilApp(res.data.perfil));
+                estado.usuarios.form = null;
+                toast(res.data.invitado ? 'Usuario creado: le llegó una invitación a ' + correo
+                                        : 'Ya tenía cuenta: se le dio acceso. Puede entrar con "¿Olvidaste tu contraseña?"');
+                render();
+            });
+    }
+
+    // Cambia rol, lugares o activo de un perfil en Supabase. Los triggers no dejan que te quites el acceso a ti mismo.
+    function actualizarPerfil(u, cambios, mensaje) {
+        if (estado.guardando) return;
+        estado.guardando = true;
+        // SUPABASE: update perfiles set ... where user_id = ...
+        SB.cliente.from('perfiles').update(cambios).eq('user_id', u.id).select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error) { render(); return toast(errorGuardar(res.error), true); }
+            Object.assign(u, perfilApp(res.data));
+            toast(mensaje(u));
+            render();
+        });
     }
 
     function cambiarRolUsuario(id, rolId) {
         var u = usuarioPorId(id), r = rolPorId(rolId);
         if (u.id === yo.id && r.permisos.indexOf('usuarios') < 0) { toast('No puedes quitarte a ti mismo el acceso a Usuarios', true); return render(); }
-        // SUPABASE: update perfiles set rol = ... where user_id = ...
-        u.rol = r.id;
-        toast('Ahora ' + u.nombre + ' es ' + r.nombre);
-        render();
+        actualizarPerfil(u, { rol: r.id }, function (x) { return 'Ahora ' + x.nombre + ' es ' + r.nombre; });
+    }
+
+    function cambiarLugarUsuario(id, lugar) {
+        var u = usuarioPorId(id), lugares = u.lugares.slice();
+        alternar(lugares, lugar);
+        var r = rolPorId(u.rol);
+        if (!lugares.length && !(r && r.permisos.indexOf('todos_lugares') >= 0)) return toast('Debe tener al menos un lugar', true);
+        actualizarPerfil(u, { lugares: lugares }, function (x) { return x.nombre + ': ' + (x.lugares.join(', ') || 'sin lugares'); });
+    }
+
+    function cambiarActivoUsuario(id) {
+        var u = usuarioPorId(id);
+        if (u.id === yo.id) return toast('No puedes desactivarte a ti mismo', true);
+        actualizarPerfil(u, { activo: !u.activo }, function (x) { return x.activo ? x.nombre + ' puede volver a entrar' : x.nombre + ' ya no puede entrar'; });
     }
 
     function cambiarPermiso(rolId, permiso) {
         var r = rolPorId(rolId);
-        if (!r || r.fijo) return;
+        if (!r || r.fijo || estado.guardando) return;
         var i = r.permisos.indexOf(permiso);
         if (i >= 0 && permiso === 'usuarios' && r.id === yo.rol) return toast('No puedes quitarle a tu propio rol el acceso a Usuarios', true);
+        var permisos = r.permisos.slice();
+        if (i >= 0) permisos.splice(i, 1); else permisos.push(permiso);
+        estado.guardando = true;
         // SUPABASE: update roles set permisos = ... (las reglas RLS leen estos permisos)
-        if (i >= 0) r.permisos.splice(i, 1); else r.permisos.push(permiso);
-        render();
+        SB.cliente.from('roles').update({ permisos: permisos }).eq('id', r.id).select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error) { render(); return toast(errorGuardar(res.error), true); }
+            r.permisos = res.data.permisos || [];
+            render();
+        });
     }
 
     function agregarRol() {
+        if (estado.guardando) return;
         var nombre = estado.usuarios.nuevoRol.trim();
         if (!nombre) return toast('Escribe el nombre del rol', true);
         if (D.roles.some(function (r) { return r.nombre.toLowerCase() === nombre.toLowerCase(); })) return toast('Ya existe un rol con ese nombre', true);
         // id sin tildes ni espacios, ej. "Solo lectura" -> "solo_lectura"
         var id = nombre.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
         if (!id || rolPorId(id)) id = 'rol_' + Date.now();
+        estado.guardando = true;
         // SUPABASE: insert into roles (id, nombre, permisos)
-        D.roles.push({ id: id, nombre: nombre, permisos: [] });
-        estado.usuarios.nuevoRol = '';
-        toast('Rol "' + nombre + '" creado sin permisos: marca lo que puede hacer');
-        render();
+        SB.cliente.from('roles').insert({ id: id, nombre: nombre, permisos: [] }).select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error) { render(); return toast(res.error.code === '23505' ? 'Ya existe un rol con ese nombre' : errorGuardar(res.error), true); }
+            D.roles.push({ id: res.data.id, nombre: res.data.nombre, permisos: res.data.permisos || [], fijo: res.data.fijo });
+            estado.usuarios.nuevoRol = '';
+            toast('Rol "' + nombre + '" creado sin permisos: marca lo que puede hacer');
+            render();
+        });
     }
 
     function quitarRol(id) {
         var r = rolPorId(id);
-        if (!r || r.fijo) return;
+        if (!r || r.fijo || estado.guardando) return;
         var usan = D.usuarios.filter(function (u) { return u.rol === id; }).length;
         if (usan) return toast('No se puede quitar: ' + usan + ' usuario(s) tienen este rol. Cámbiales el rol primero', true);
+        estado.guardando = true;
         // SUPABASE: delete from roles where id = ...
-        D.roles.splice(D.roles.indexOf(r), 1);
-        toast('Rol "' + r.nombre + '" quitado');
-        render();
+        SB.cliente.from('roles').delete().eq('id', id).select().then(function (res) {
+            estado.guardando = false;
+            if (res.error || !res.data || !res.data.length) { render(); return toast(res.error ? errorGuardar(res.error) : 'No se pudo quitar el rol', true); }
+            D.roles.splice(D.roles.indexOf(r), 1);
+            toast('Rol "' + r.nombre + '" quitado');
+            render();
+        });
     }
 
     // Barra lateral: usuario actual y selector "Probar como" (solo para el diseño)
@@ -1666,8 +1732,7 @@
         obj[partes[partes.length - 1]] = valor;
     }
 
-    var PENDIENTES_FASE2 = ['plan-publicar', 'plan-borrador',
-        'usr-guardar', 'usr-lugar', 'usr-activo', 'rol-permiso', 'rol-agregar', 'rol-quitar', 'sync-ahora'];
+    var PENDIENTES_FASE2 = ['plan-publicar', 'plan-borrador', 'sync-ahora'];
 
     //clics
     vista.addEventListener('click', function (e) {
@@ -1739,16 +1804,8 @@
             case 'usr-cancelar': estado.usuarios.form = null; render(); break;
             case 'usr-guardar': guardarUsuario(); break;
             case 'usr-form-lugar': alternar(estado.usuarios.form.lugares, val); render(); break;
-            case 'usr-lugar':
-                // SUPABASE: update perfiles set lugares = ... where user_id = ...
-                alternar(usuarioPorId(Number(el.getAttribute('data-id'))).lugares, val); render(); break;
-            case 'usr-activo':
-                var ua = usuarioPorId(Number(el.getAttribute('data-id')));
-                if (ua.id === yo.id) { toast('No puedes desactivarte a ti mismo', true); break; }
-                // SUPABASE: update perfiles set activo = not activo (un usuario inactivo ya no puede entrar)
-                ua.activo = !ua.activo;
-                toast(ua.activo ? ua.nombre + ' puede volver a entrar' : ua.nombre + ' ya no puede entrar');
-                render(); break;
+            case 'usr-lugar': cambiarLugarUsuario(el.getAttribute('data-id'), val); break;
+            case 'usr-activo': cambiarActivoUsuario(el.getAttribute('data-id')); break;
             case 'rol-permiso': cambiarPermiso(el.getAttribute('data-id'), val); break;
             case 'rol-agregar': agregarRol(); break;
             case 'rol-quitar': quitarRol(val); break;
@@ -1785,7 +1842,7 @@
     vista.addEventListener('change', function (e) {
         var el = e.target;
         if (el.getAttribute('data-action') === 'plan-archivo' && el.files && el.files[0]) { cargarArchivoPlan(el.files[0].name); return; }
-        if (el.getAttribute('data-action') === 'usr-rol') { render(); toast('Esto todavía no se guarda en Supabase: llega en la fase 2', true); return; }
+        if (el.getAttribute('data-action') === 'usr-rol') { cambiarRolUsuario(el.getAttribute('data-id'), el.value); return; }
         var b = el.getAttribute('data-bind');
         if (!b) return;
         asignar(b, el.value);
