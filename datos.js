@@ -17,6 +17,8 @@
     var nombres = {};   // user_id -> nombre, para mostrar quién anuló o corrigió
     // Si el enlace del correo es una invitación o recuperación, primero se pide la contraseña nueva
     var vieneDeCorreo = /type=(recovery|invite)/.test(location.hash);
+    // Versión publicada: la toma del ?v= con que index.html carga este archivo y se la pasa a app.js
+    var VERSION = ((document.currentScript && document.currentScript.src || '').match(/[?&]v=([^&]+)/) || [])[1] || '';
 
     function esc(s) {
         return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -72,6 +74,11 @@
             producto_no_aplicado: r.producto_no_aplicado || '', producto_aplicado: r.producto_aplicado || '',
             extra_etapa: r.etapa_extra || '', extra_producto: r.producto_extra || '', extra_dosis: r.dosis_extra || ''
         });
+    }
+
+    function mapVivero(v) {
+        return { id: v.id, nombre: v.nombre, tipo: v.tipo || '', lugar: v.lugar, temporada: v.temporada,
+            fecha_siembra: v.fecha_siembra, activo: v.activo, study_dbid: v.study_dbid };
     }
 
     // Supabase entrega máximo 1000 filas por consulta: se piden por páginas
@@ -219,10 +226,7 @@
                     usuarios: r[5].data.map(function (p) {
                         return { id: p.user_id, nombre: p.nombre, correo: p.correo, rol: p.rol, lugares: p.lugares || [], activo: p.activo };
                     }),
-                    viveros: r[0].map(function (v) {
-                        return { id: v.id, nombre: v.nombre, tipo: v.tipo || '', lugar: v.lugar, temporada: v.temporada,
-                            fecha_siembra: v.fecha_siembra, activo: v.activo, study_dbid: v.study_dbid };
-                    }).filter(function (v) { return v.fecha_siembra; }),
+                    viveros: r[0].map(mapVivero).filter(function (v) { return v.fecha_siembra; }),
                     planes: armarPlanes(r[1]),
                     planArchivoEjemplo: { nombre: '(sin archivo de ejemplo)', filas: [] },
                     registro_riegos: r[2].map(mapRiego).map(conCorrecciones('registro_riegos')),
@@ -236,12 +240,12 @@
                         return { study_dbid: s.study_dbid, nombre: s.trial_carpeta || s.study_name, temporada: temporadaDe(s.trial_carpeta || s.study_name) };
                     })
                 };
-                window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, salir: salir };
+                window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, mapVivero: mapVivero, salir: salir };
 
                 document.body.classList.remove('sin-sesion');
                 if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');
                 var s = document.createElement('script');
-                s.src = 'app.js';
+                s.src = 'app.js' + (VERSION ? '?v=' + VERSION : '');
                 document.body.appendChild(s);
             });
         }).catch(errorCarga);

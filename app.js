@@ -636,7 +636,7 @@
     function formularioVivero(fv) { 
         var cat = D.catalogos;
         var lugares = unicos(D.viveros.map(function (v) { return v.lugar; }));
-        var estudios = D.estudiosBMS.filter(function (e) { return !fv.temporada || e.temporada === fv.temporada; });
+        var estudios = D.estudiosBMS.filter(function (e) { return !fv.temporada.trim() || e.temporada === fv.temporada.trim().toUpperCase(); });
         var elegido = fv.study_dbid ? estudioPorId(Number(fv.study_dbid)): null;
         var dds = fv.fecha_siembra ? diasEntre(deISO(fv.fecha_siembra), hoy()) : null;
 
@@ -667,11 +667,17 @@
                 (elegido && elegido.nombre !== fv.nombre.trim() ? '<div class="notice warn">El estudio elegido se llama <b>' + esc(elegido.nombre) + '</b> en BMS y el vivero <b>' + esc(fv.nombre || '(sin nombre)') + '</b>. Verifica que sea correcto antes de guardar.' +
                     '<div style="margin-top:8px"><button type="button" class="btn btn-sm" data-action="viv-usar-nombre-bms">Usar el nombre de BMS</button></div></div>': '') +
                 (elegido && elegido.nombre === fv.nombre.trim() ? '<div class="notice muted">✓ El nombre coincide con el estudio de BMS.</div>' : '') +
-                '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="viv-guardar">' + (fv.id ? 'Guardar cambios' : 'Crear vivero') + '</button></div>' +
+                '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="viv-guardar"' + (estado.guardando ? ' disabled' : '') + '>' +
+                    (estado.guardando ? 'Guardando…' : fv.id ? 'Guardar cambios' : 'Crear vivero') + '</button></div>' +
             '</section>';
     }
 
+    function tieneRegistros(id) {
+        return D.registro_riegos.concat(D.registro_aplicaciones).some(function (r) { return r.vivero_id === id; });
+    }
+
     function guardarVivero() {
+        if (estado.guardando) return;   // evita el doble toque
         var fv = estado.viveros.form;
         var nombre = fv.nombre.trim(), temporada = fv.temporada.trim().toUpperCase();
         if (!nombre) return toast('Escribe el nombre del vivero', true);
@@ -679,25 +685,46 @@
         if (!fv.lugar) return toast('Elige el lugar', true);
         if (!fv.fecha_siembra) return toast('Indica la fecha de siembra', true);
         if (fv.fecha_siembra > aISO(hoy())) return toast('La fecha de siembra no puede ser futura', true);
-        var repetido = D.viveros.filter(function (v) { return v.id !== fv.id && v.temporada === temporada && v.nombre.toLowerCase() === nombre.toLowerCase(); })[0];
-        if (repetido) return toast('Ya existe un vivero con ese nombre ' + temporada, true);
+        var repetido = D.viveros.filter(function (v) { return v.id !== fv.id && v.nombre.toLowerCase() === nombre.toLowerCase(); })[0];
+        if (repetido) return toast('Ya existe un vivero con ese nombre (' + repetido.temporada + ')', true);
         var study = fv.study_dbid ? Number(fv.study_dbid) : null;
         if (study && viveroConEstudio(study, fv.id)) return toast('Ese estudio de BMS ya está vinculado a otro vivero', true);
+        var antes = fv.id ? viveroPorId(fv.id) : null;
+        // Cada registro guarda su propia copia del lugar y la temporada: no se cambian si el vivero ya tiene registros
+        if (antes && (antes.lugar !== fv.lugar || antes.temporada !== temporada) && tieneRegistros(antes.id))
+            return toast('Este vivero ya tiene registros: no se puede cambiar el lugar ni la temporada', true);
 
         var datos = { nombre: nombre, tipo: fv.tipo, lugar: fv.lugar, temporada: temporada, fecha_siembra: fv.fecha_siembra, activo: fv.activo, study_dbid: study };
-        if (fv.id){
-            // SUPABASE: update viveros set ... where id = fv.id
-            Object.assign(viveroPorId(fv.id), datos);
-            toast('Vivero actualizado');
-        } else {
-            //SUPABASE: insert into viveros (...) returning id
-            datos.id = D.viveros.reduce(function (m, v) { return Math.max(m, v.id); }, 0) + 1;
-            D.viveros.push(datos);
-            toast('Vivero creado' + (study ? '' : ' · recuerda vincularlo con BMS'));
-        }
-        estado.viveros.form = null;
+        estado.guardando = true;
         render();
-     }
+        // SUPABASE: insert o update en viveros. Las reglas RLS solo lo permiten con el permiso "viveros". El id lo pone la base.
+        var consulta = antes ? SB.cliente.from('viveros').update(datos).eq('id', antes.id) : SB.cliente.from('viveros').insert(datos);
+        consulta.select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error) {
+                render();
+                return toast(res.error.code === '23505' ? 'Ya existe un vivero con ese nombre' : errorGuardar(res.error), true);
+            }
+            if (antes) Object.assign(antes, SB.mapVivero(res.data)); else D.viveros.push(SB.mapVivero(res.data));
+            toast(antes ? 'Vivero actualizado' : 'Vivero creado' + (study ? '' : ' · recuerda vincularlo con BMS'));
+            estado.viveros.form = null;
+            render();
+        });
+    }
+
+    function cambiarActivoVivero(id) {
+        if (estado.guardando) return;
+        var v = viveroPorId(id);
+        estado.guardando = true;
+        // SUPABASE: update viveros set activo = not activo
+        SB.cliente.from('viveros').update({ activo: !v.activo }).eq('id', id).select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error) return toast(errorGuardar(res.error), true);
+            Object.assign(v, SB.mapVivero(res.data));
+            toast(v.activo ? 'Vivero activado: vuelve a aparecer en Captura' : 'Vivero desactivado: ya no aparece en Captura');
+            render();
+        });
+    }
 
      // -------------------------------------------------------------
      // PANTALLA 6 · DETALLE DE UN VIVERO (#/vivero/ID)
@@ -1639,7 +1666,7 @@
         obj[partes[partes.length - 1]] = valor;
     }
 
-    var PENDIENTES_FASE2 = ['viv-guardar', 'viv-activo', 'plan-publicar', 'plan-borrador',
+    var PENDIENTES_FASE2 = ['plan-publicar', 'plan-borrador',
         'usr-guardar', 'usr-lugar', 'usr-activo', 'rol-permiso', 'rol-agregar', 'rol-quitar', 'sync-ahora'];
 
     //clics
@@ -1678,12 +1705,7 @@
             case 'viv-tipo': estado.viveros.form.tipo = val; render(); break;
             case 'viv-form-activo': estado.viveros.form.activo = val === '1'; render(); break;
             case 'viv-ver': estado.viveros.ver = val; render(); break;
-            case 'viv-activo':
-                // SUPABASE: update viveros set activo = not activo where id = val
-                var vv =viveroPorId(Number(val));
-                vv.activo = !vv.activo;
-                toast(vv.activo ? 'Vivero activado: vuelve a aparecer en Captura' : 'Vivero desactivado: ya no aparece en Captura');
-                render(); break;
+            case 'viv-activo': cambiarActivoVivero(Number(val)); break;
             case 'cap-modo': estado.captura = nuevaCaptura(val); estado.captura.viveroId = c.viveroId; render(); break;
             case 'cap-vivero': c.viveroId = Number(val); c.planNum = ''; render(); break;
             case 'cap-set':
