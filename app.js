@@ -13,6 +13,9 @@
     var yo = usuarioPorId(D.usuarioActualId);
     // Cada registro necesita un id para corregirlo o anularlo (en Supabase es submission_id).
     D.registro_riegos.concat(D.registro_aplicaciones).forEach(function (r) { if (!r.submission_id) r.submission_id = nuevoId(); });
+    // Correcciones guardadas en Supabase: "antes" llega como registro completo y se muestra como resumen
+    D.registro_riegos.forEach(function (r) { textoCorrecciones(r, 'riego'); });
+    D.registro_aplicaciones.forEach(function (r) { textoCorrecciones(r, 'apli'); });
 
     //---------------  Utilidades ----------------------------------
     function esc(s) { 
@@ -866,6 +869,11 @@
         if (r.realizado === 'PARCIAL') return txt + ' · ' + (r.cambio || 'sin cambio anotado');
         return txt; 
     }
+    function textoCorrecciones(r, t) {
+        (r.correcciones || []).forEach(function (c) {
+            if (c.antes && typeof c.antes === 'object') c.antes = resumenRegistro({ t: t, r: c.antes });
+        });
+    }
     function queAplicacion(r, v) {
         if (r.num_aplicacion === 'EXTRA') return 'EXTRA · ' + (r.extra_producto || 'fuera de plan');
         var plan = planVigente('aplicaciones', v.lugar, v.temporada);
@@ -1001,13 +1009,16 @@
                     '<button type="button" data-action="reg-cambio" data-valor="cambioDosis" aria-pressed="' + fc.cambioDosis + '">Dosis</button>' +
                     '<button type="button" data-action="reg-cambio" data-valor="cambioProducto" aria-pressed="' + fc.cambioProducto + '">Producto</button>' +
                 '</div></div>' +
-                '<label class="field">Detalle del cambio (opcional)<input type="text" data-bind="registros.form.cambio" value="' + esc(fc.cambio) + '" placeholder="Ej: no se aplicó Vayego"></label>' : '') +
+                (fc.cambioDosis ? '<label class="field">Dosis que se aplicó<input type="text" data-bind="registros.form.dosisAplicada" value="' + esc(fc.dosisAplicada) + '" placeholder="Ej: 0.10 L/mz"></label>' : '') +
+                (fc.cambioProducto ? '<label class="field">Producto que NO se aplicó<input type="text" data-bind="registros.form.productoNoAplicado" value="' + esc(fc.productoNoAplicado) + '" placeholder="Ej: Winner"></label>' +
+                    '<label class="field">Producto que se aplicó en su lugar (opcional)<input type="text" data-bind="registros.form.productoAplicado" value="' + esc(fc.productoAplicado) + '" placeholder="Ej: Ampligo"></label>' : '') : '') +
               (fc.realizado === 'NO' ? '<label class="field">Razón (obligatoria)<select data-bind="registros.form.razon"><option value="">- Selecciona -</option>' + opciones(cat.razonesAplicacionNo, fc.razon) + '</select></label>' : '');
         return '<tr class="fila-form"><td colspan="6"><div class="form-registro">' +
             '<div><b>Corregir registro</b><div class="kpi-sub">El vivero y la aplicación no se cambian. Si están equivocados, anula este registro y capturalo de nuevo.</div></div>' +
             '<div class="grid-form">' + campos +
                 '<label class="field ancho">Observaciones<input type="text" data-bind="registros.form.obs" value="' + esc(fc.obs) + '"></label></div>' +
-            '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="reg-guardar">Guardar corrección</button>' +
+            '<div class="field-inline"><button type="button" class="btn btn-primary" data-action="reg-guardar"' + (estado.guardando ? ' disabled' : '') + '>' +
+                (estado.guardando ? 'Guardando…' : 'Guardar corrección') + '</button>' +
                 '<button type="button" class="btn" data-action="reg-cancelar">Cancelar</button></div>' +
         '</div></td></tr>';
     }
@@ -1022,7 +1033,8 @@
                 '<label class="field ancho">Detalle' + (f.motivo === 'Otro' ? ' (obligatorio)' : ' (opcional)') +
                     '<input type="text" data-bind="registros.motivoDetalle" value="' + esc(f.motivoDetalle) + '" placeholder="Ej: se registró dos veces desde dos tablets"></label>' +
                 '</div>' +
-                '<div class="field-inline"><button type="button" class="btn btn-rojo" data-action="reg-confirmar-anular">Confirmar anulación</button>' +
+                '<div class="field-inline"><button type="button" class="btn btn-rojo" data-action="reg-confirmar-anular"' + (estado.guardando ? ' disabled' : '') + '>' +
+                    (estado.guardando ? 'Guardando…' : 'Confirmar anulación') + '</button>' +
                     '<button type="button" class="btn" data-action="reg-cancelar">Cancelar</button></div>' +
         '</div></td></tr>';
     }
@@ -1033,58 +1045,87 @@
         estado.registros.editando = id;
         estado.registros.form = x.t === 'riego'
             ? { fecha: r.fecha_riego, efectivo: r.riego_efectivo, tipoRiego: r.tipo_riego || '', razon: r.razon_no || '', obs: r.observaciones || '' }
-            : { realizado: r.realizado, fechaReal: r.fecha_real || aISO(hoy()), cambio: '', cambioDosis: false, cambioProducto: false, razon: r.razon_no || '', obs: r.observaciones || ''};
-        if (x.t === 'apli') Object.assign(estado.registros.form, leerCambio(r.cambio));
+            : { realizado: r.realizado, fechaReal: r.fecha_real || aISO(hoy()), razon: r.razon_no || '', obs: r.observaciones || '',
+                // PARCIAL: se llena con las columnas reales (cambio_algo, dosis_aplicada, producto_no_aplicado, producto_aplicado)
+                cambioDosis: /DOSIS/.test(r.cambio_algo), cambioProducto: /PRODUCTO/.test(r.cambio_algo),
+                dosisAplicada: r.dosis_aplicada || '', productoNoAplicado: r.producto_no_aplicado || '', productoAplicado: r.producto_aplicado || '' };
         render();
     }
 
-    // Separa el texto guardado en "cambio" (ej. "Cambió dosis y producto · no se aplicó Vayego")
-    // en los botones Dosis/Producto y el detalle. Los registros viejos con texto libre quedan como detalle.
-    function leerCambio(texto) {
-        var m = String(texto || '').match(/^Cambió (dosis y producto|dosis|producto)(?: · (.*))?$/);
-        if (!m) return { cambioDosis: false, cambioProducto: false, cambio: texto || '' };
-        return { cambioDosis: m[1].indexOf('dosis') >= 0, cambioProducto: m[1].indexOf('producto') >= 0, cambio: m[2] || '' };
+    // Mensaje claro cuando Supabase no acepta un cambio
+    function errorGuardar(err) {
+        if (!navigator.onLine || /fetch|network/i.test(err.message)) return 'Sin señal: no se guardó. Intenta de nuevo cuando tengas conexión';
+        if (err.code === 'PGRST116') return 'No se guardó: tu rol no puede cambiar este registro';
+        return 'No se guardó: ' + err.message;
     }
 
     function guardarCorreccion() {
-        var x = buscarRegistro(estado.registros.editando), r = x.r, fc= estado.registros.form, hoyISO = aISO(hoy());
-        var cambios;
+        if (estado.guardando) return;   // evita el doble toque
+        var x = buscarRegistro(estado.registros.editando), r = x.r, fc = estado.registros.form, hoyISO = aISO(hoy());
+        var tabla, cambios;
         if (x.t === 'riego') {
             if (!fc.fecha) return toast('Indica la fecha del riego', true);
             if (fc.fecha > hoyISO) return toast('La fecha no puede ser futura', true);
             if (fc.efectivo === 'SI' && !fc.tipoRiego) return toast('Elige el tipo de riego', true);
             if (fc.efectivo === 'NO' && !fc.razon) return toast('La razón es obligatoria cuando no se regó', true);
-            cambios = { fecha_riego: fc.fecha, riego_efectivo: fc.efectivo, tipo_riego: fc.efectivo === 'SI' ? fc.tipoRiego : '', 
-                        razon_no: fc.efectivo === 'NO' ? fc.razon : '', observaciones: fc.obs.trim() };
+            tabla = 'registro_riegos';
+            cambios = { fecha_riego: fc.fecha, riego_efectivo: fc.efectivo, tipo_riego: fc.efectivo === 'SI' ? fc.tipoRiego : null,
+                        razon_no: fc.efectivo === 'NO' ? fc.razon : null, observaciones: fc.obs.trim() || null };
         } else {
+            var parcial = fc.realizado === 'PARCIAL' && r.num_aplicacion !== 'EXTRA';
             if (fc.realizado !== 'NO' && !fc.fechaReal) return toast('Indica la fecha real', true);
             if (fc.realizado !== 'NO' && fc.fechaReal > hoyISO) return toast('La fecha no puede ser futura', true);
-            if (fc.realizado === 'PARCIAL' && r.num_aplicacion !== 'EXTRA' && !fc.cambioDosis && !fc.cambioProducto) return toast('Indica si cambió la dosis, el producto o los dos', true);
+            if (parcial && !fc.cambioDosis && !fc.cambioProducto) return toast('Indica si cambió la dosis, el producto o los dos', true);
+            if (parcial && fc.cambioDosis && !fc.dosisAplicada.trim()) return toast('Escribe la dosis que se aplicó', true);
+            if (parcial && fc.cambioProducto && !fc.productoNoAplicado.trim()) return toast('Escribe qué producto no se aplicó', true);
             if (fc.realizado === 'NO' && !fc.razon) return toast('La razón es obligatoria cuando no se realizó', true);
+            tabla = 'registro_aplicaciones';
+            // Mismas columnas que guarda Captura
             cambios = { realizado: fc.realizado, fecha_real: fc.realizado === 'NO' ? null : fc.fechaReal,
-                        cambio: fc.realizado === 'PARCIAL' && r.num_aplicacion !== 'EXTRA' ? textoCambio(fc) : '', razon_no: fc.realizado === 'NO' ? fc.razon : '', observaciones: fc.obs.trim() };
+                        cambio_algo: parcial ? (fc.cambioDosis && fc.cambioProducto ? 'DOSIS Y PRODUCTO' : fc.cambioDosis ? 'DOSIS' : 'PRODUCTO') : null,
+                        dosis_aplicada: parcial && fc.cambioDosis ? fc.dosisAplicada.trim() : null,
+                        producto_no_aplicado: parcial && fc.cambioProducto ? fc.productoNoAplicado.trim() : null,
+                        producto_aplicado: parcial && fc.cambioProducto ? (fc.productoAplicado.trim() || null) : null,
+                        razon_no: fc.realizado === 'NO' ? fc.razon : null, observaciones: fc.obs.trim() || null };
         }
-        var hubo = Object.keys(cambios).some(function (k) { return (r[k] || '') !== (cambios[k] || ''); });
-        if (!hubo) return toast ('No hay cambios para guardar', true);
-        // SUPABASE: update registro_riegos / registro_aplicaciones set ..., corregido_por, corregido_en; valor_anterior where submission_id = ...
-        r.correcciones = (r.correcciones || []).concat([{ en: marcaAhora(), por: yo.nombre, antes: resumenRegistro(x) }]);
-        Object.assign(r, cambios);
-        cerrarFormsRegistro();
-        toast('Corrección guardada');
+        var hubo = Object.keys(cambios).some(function (k) { return String(r[k] || '') !== String(cambios[k] || ''); });
+        if (!hubo) return toast('No hay cambios para guardar', true);
+        var antes = resumenRegistro(x);
+        estado.guardando = true;
         render();
+        // SUPABASE: solo se mandan las columnas que se pueden corregir. El trigger revisa el permiso "corregir",
+        // pone corregido_por y corregido_en, y guarda el antes y el después en registro_correcciones.
+        SB.cliente.from(tabla).update(cambios).eq('id', r.id).select().single().then(function (res) {
+            estado.guardando = false;
+            if (res.error) { render(); return toast(errorGuardar(res.error), true); }
+            var correcciones = (r.correcciones || []).concat([{ en: marcaAhora(), por: yo.nombre, antes: antes }]);
+            Object.assign(r, x.t === 'riego' ? SB.mapRiego(res.data) : SB.mapAplicacion(res.data));
+            r.correcciones = correcciones;
+            cerrarFormsRegistro();
+            toast('Corrección guardada');
+            render();
+        });
     }
 
     function confirmarAnulacion() {
         var f = estado.registros;
+        if (estado.guardando) return;   // evita el doble toque
         if (!f.motivo) return toast('Elige el motivo de la anulación', true);
-        if (f.motivo === 'Otro' && !f.motivoDetalle.trim()) return toast('Describe el motivo del detalle', true);
-        var x = buscarRegistro(f.anulando);
-        // SUPABASE: update ... set anulado = true, motivo_anulacion, anulado_en where submission_id = ...
-        Object.assign(x.r, { anulado: true, motivo_anulacion: f.motivo + (f.motivoDetalle.trim() ? ' ·' + f.motivoDetalle.trim() : ''),
-                             anulado_por: yo.nombre, anulado_en: marcaAhora() });
-        cerrarFormsRegistro();
-        toast('Registro anulado: ya no cuenta en el Panel ni se sube a BMS');
+        if (f.motivo === 'Otro' && !f.motivoDetalle.trim()) return toast('Describe el motivo en el detalle', true);
+        var x = buscarRegistro(f.anulando), r = x.r;
+        var motivo = f.motivo + (f.motivoDetalle.trim() ? ' · ' + f.motivoDetalle.trim() : '');
+        estado.guardando = true;
         render();
+        // SUPABASE: solo anulado y motivo. El trigger revisa el permiso "anular" y pone anulado_por y anulado_en.
+        SB.cliente.from(x.t === 'riego' ? 'registro_riegos' : 'registro_aplicaciones')
+            .update({ anulado: true, motivo_anulacion: motivo }).eq('id', r.id).select().single().then(function (res) {
+                estado.guardando = false;
+                if (res.error) { render(); return toast(errorGuardar(res.error), true); }
+                Object.assign(r, x.t === 'riego' ? SB.mapRiego(res.data) : SB.mapAplicacion(res.data));
+                cerrarFormsRegistro();
+                toast('Registro anulado: ya no cuenta en el Panel ni en el Detalle');
+                render();
+            });
     }
             
     // --------------------------------------------------
@@ -1306,12 +1347,6 @@
             etapa_extra: extra ? c.extraEtapa : null, producto_extra: extra ? c.extraProducto.trim() : null,
             dosis_extra: extra ? (c.extraDosis.trim() || null) : null
         };
-    }
-    function textoCambio(c) {
-        var que = [];
-        if (c.cambioDosis) que.push('dosis');
-        if (c.cambioProducto) que.push('producto');
-        return 'Cambió ' + que.join(' y ') + (c.cambio.trim() ? ' · ' + c.cambio.trim() : '');
     }
 
     function nuevoId() {
@@ -1604,7 +1639,7 @@
         obj[partes[partes.length - 1]] = valor;
     }
 
-    var PENDIENTES_FASE2 = ['reg-guardar', 'reg-confirmar-anular', 'viv-guardar', 'viv-activo', 'plan-publicar', 'plan-borrador',
+    var PENDIENTES_FASE2 = ['viv-guardar', 'viv-activo', 'plan-publicar', 'plan-borrador',
         'usr-guardar', 'usr-lugar', 'usr-activo', 'rol-permiso', 'rol-agregar', 'rol-quitar', 'sync-ahora'];
 
     //clics
@@ -1671,7 +1706,8 @@
                 var campoR = el.getAttribute('data-campo'), fr = estado.registros.form;
                 fr[campoR] = val;
                 if (campoR === 'efectivo') { fr.tipoRiego = ''; fr.razon = ''; }
-                if (campoR === 'realizado') { fr.razon = ''; fr.cambio = ''; fr.cambioDosis = false; fr.cambioProducto = false; }
+                if (campoR === 'realizado') { fr.razon = ''; fr.cambioDosis = false; fr.cambioProducto = false;
+                                              fr.dosisAplicada = ''; fr.productoNoAplicado = ''; fr.productoAplicado = ''; }
                 render(); break;
             case 'reg-cambio': estado.registros.form[val] = !estado.registros.form[val]; render(); break;
             case 'reg-guardar': guardarCorreccion(); break;

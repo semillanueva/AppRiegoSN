@@ -195,10 +195,23 @@
             return Promise.all([
                 traerTodo('viveros'), traerTodo('plan'), traerTodo('registro_riegos'), traerTodo('registro_aplicaciones'),
                 sb.from('roles').select('*').order('creado_en'), sb.from('perfiles').select('*').order('nombre'),
-                sb.from('studies').select('study_dbid, study_name, trial_carpeta').order('study_dbid')
+                sb.from('studies').select('study_dbid, study_name, trial_carpeta').order('study_dbid'),
+                traerTodo('registro_correcciones')
             ]).then(function (r) {
                 [r[4], r[5], r[6]].forEach(function (x) { if (x.error) throw x.error; });
                 r[5].data.forEach(function (p) { nombres[p.user_id] = p.nombre; });
+
+                // Historial de correcciones de cada registro (de la más vieja a la más nueva).
+                // "antes" es la fila completa antes del cambio; app.js la convierte en texto.
+                var corr = {};
+                r[7].forEach(function (c) {
+                    var k = c.tabla + '|' + c.registro_id;
+                    (corr[k] = corr[k] || []).push({ en: marcaLocal(c.corregido_en), por: nombres[c.corregido_por] || 'otro usuario',
+                        antes: c.tabla === 'registro_riegos' ? mapRiego(c.antes) : mapAplicacion(c.antes) });
+                });
+                var conCorrecciones = function (tabla) {
+                    return function (x) { x.correcciones = corr[tabla + '|' + x.id] || []; return x; };
+                };
 
                 window.DATA = {
                     usuarioActualId: perfil.user_id,
@@ -212,8 +225,8 @@
                     }).filter(function (v) { return v.fecha_siembra; }),
                     planes: armarPlanes(r[1]),
                     planArchivoEjemplo: { nombre: '(sin archivo de ejemplo)', filas: [] },
-                    registro_riegos: r[2].map(mapRiego),
-                    registro_aplicaciones: r[3].map(mapAplicacion),
+                    registro_riegos: r[2].map(mapRiego).map(conCorrecciones('registro_riegos')),
+                    registro_aplicaciones: r[3].map(mapAplicacion).map(conCorrecciones('registro_aplicaciones')),
                     // Todavía no hay datos reales de la subida a BMS en la app (llega con la Edge Function)
                     sync: { corrida: { hora: '-', duracion: '-' }, resultados: [], noches: [] },
                     duplicadosBloqueados: 0,
