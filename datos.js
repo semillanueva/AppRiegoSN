@@ -94,20 +94,49 @@
         return pagina(0);
     }
 
-    // Filas de plan -> un plan por lugar y temporada, como en el diseño
-    function armarPlanes(filas) {
+    // Filas de plan -> un plan por lugar y temporada, como en el diseño.
+    // plan_historial guarda cada plan reemplazado (todas sus filas con la misma hora): cada hora es una versión anterior.
+    function filaPlan(f) {
+        return { num: f.num, dds_inicio: f.dds_inicio, dds_fin: f.dds_fin, dds_ventana: f.dds_ventana || '',
+            etapa: f.etapa || '', categoria: f.categoria || '', producto: f.producto || '', dosis: f.dosis || '',
+            observacion: f.observacion || '' };
+    }
+    function porNumero(a, b) { return a.num - b.num; }
+    function armarPlanes(filas, historial) {
         var porClave = {};
-        filas.forEach(function (f) {
+        function plan(f) {
             var k = f.lugar + '|' + f.temporada;
-            if (!porClave[k]) porClave[k] = { id: k, tipo: 'aplicaciones', lugar: f.lugar, temporada: f.temporada,
-                version: 1, estado: 'vigente', nota: '', filas: [] };
-            porClave[k].filas.push({ num: f.num, dds_inicio: f.dds_inicio, dds_fin: f.dds_fin, dds_ventana: f.dds_ventana || '',
-                etapa: f.etapa || '', categoria: f.categoria || '', producto: f.producto || '', dosis: f.dosis || '',
-                observacion: f.observacion || '' });
+            return porClave[k] || (porClave[k] = { id: k, tipo: 'aplicaciones', lugar: f.lugar, temporada: f.temporada,
+                version: 1, estado: 'vigente', nota: '', filas: [], anteriores: {} });
+        }
+        filas.forEach(function (f) { plan(f).filas.push(filaPlan(f)); });
+        (historial || []).forEach(function (f) {
+            var p = plan(f), a = p.anteriores;
+            (a[f.archivado_en] = a[f.archivado_en] || []).push(filaPlan(f));
         });
-        return Object.keys(porClave).map(function (k) {
-            porClave[k].filas.sort(function (a, b) { return a.num - b.num; });
-            return porClave[k];
+        var lista = [];
+        Object.keys(porClave).forEach(function (k) {
+            var p = porClave[k], fechas = Object.keys(p.anteriores).sort();
+            fechas.forEach(function (fecha, i) {
+                var m = marcaLocal(fecha);
+                lista.push({ id: k + '|' + fecha, tipo: 'aplicaciones', lugar: p.lugar, temporada: p.temporada, version: i + 1, estado: 'reemplazado',
+                    nota: 'Reemplazado el ' + m.slice(8, 10) + '/' + m.slice(5, 7) + '/' + m.slice(0, 4) + ' · ' + p.anteriores[fecha].length + ' aplicaciones',
+                    filas: p.anteriores[fecha].sort(porNumero) });
+            });
+            delete p.anteriores;
+            if (p.filas.length) {
+                p.version = fechas.length + 1;
+                p.filas.sort(porNumero);
+                p.nota = p.filas.length + ' aplicaciones';
+                lista.push(p);
+            }
+        });
+        return lista;
+    }
+    // Plan vigente + historial (se usa al entrar y después de publicar un plan)
+    function cargarPlanes() {
+        return Promise.all([traerTodo('plan'), traerTodo('plan_historial', 'archivado_en')]).then(function (r) {
+            return armarPlanes(r[0], r[1]);
         });
     }
 
@@ -200,7 +229,7 @@
 
             // SUPABASE: cada consulta solo devuelve lo que las reglas RLS dejan ver a este usuario
             return Promise.all([
-                traerTodo('viveros'), traerTodo('plan'), traerTodo('registro_riegos'), traerTodo('registro_aplicaciones'),
+                traerTodo('viveros'), cargarPlanes(), traerTodo('registro_riegos'), traerTodo('registro_aplicaciones'),
                 sb.from('roles').select('*').order('creado_en'), sb.from('perfiles').select('*').order('nombre'),
                 sb.from('studies').select('study_dbid, study_name, trial_carpeta').order('study_dbid'),
                 traerTodo('registro_correcciones')
@@ -227,7 +256,7 @@
                         return { id: p.user_id, nombre: p.nombre, correo: p.correo, rol: p.rol, lugares: p.lugares || [], activo: p.activo };
                     }),
                     viveros: r[0].map(mapVivero).filter(function (v) { return v.fecha_siembra; }),
-                    planes: armarPlanes(r[1]),
+                    planes: r[1],
                     planArchivoEjemplo: { nombre: '(sin archivo de ejemplo)', filas: [] },
                     registro_riegos: r[2].map(mapRiego).map(conCorrecciones('registro_riegos')),
                     registro_aplicaciones: r[3].map(mapAplicacion).map(conCorrecciones('registro_aplicaciones')),
@@ -240,7 +269,7 @@
                         return { study_dbid: s.study_dbid, nombre: s.trial_carpeta || s.study_name, temporada: temporadaDe(s.trial_carpeta || s.study_name) };
                     })
                 };
-                window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, mapVivero: mapVivero, salir: salir };
+                window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, mapVivero: mapVivero, cargarPlanes: cargarPlanes, salir: salir };
 
                 document.body.classList.remove('sin-sesion');
                 if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');

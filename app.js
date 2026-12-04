@@ -184,7 +184,7 @@
     //----------- Estado de la interfaz ------------------------------------------
     var estado = {
         filtro: { temporada: '2026C', lugar: 'Centro Experimental', verCercanas: 'urgentes' },
-        planes: { tipo: 'aplicaciones', lugar: 'Centro Experimental', temporada: '2026C', archivo: null, filas: null },
+        planes: { tipo: 'aplicaciones', lugar: 'Centro Experimental', temporada: '2026C', archivo: null, filas: null, avisos: [] },
         captura: nuevaCaptura('riego'),
         capturaLugar: yo.lugares[0] || 'Todos',
         viveros: { temporada: '2026C', lugar: 'Todos', ver: 'activos', form: null },
@@ -365,7 +365,76 @@
 
     //------------------------------------------------------------------------------
     // PANTALLA 2 · CARGAR PLAN
+    // Lee el Excel del equipo técnico, lo compara con el plan vigente y lo publica en Supabase.
     //------------------------------------------------------------------------------
+    // ---- Lectura del Excel del plan (SheetJS) ----
+    // Formato del equipo técnico: una fila de títulos (DDS / Etapa, Categoría, Producto, Dosis, Observación),
+    // filas de sección (solo texto en una celda) y una fila por aplicación. Productos y dosis en varias líneas.
+    function lineasDe(t) { return String(t == null ? '' : t).split(/\r?\n/).map(function (s) { return s.replace(/\s+/g, ' ').trim(); }).filter(Boolean); }
+    // Une las líneas con " + "; las que empiezan con "(" o "+" se pegan a la anterior
+    function unirLineas(t) {
+        var out = [];
+        lineasDe(t).forEach(function (l) {
+            if (out.length && /^[(+]/.test(l)) out[out.length - 1] += ' ' + l;
+            else out.push(l);
+        });
+        return out.join(' + ');
+    }
+    // "  25–30 DDS / V7–V9  (3a.)" -> { dds_inicio: 25, dds_fin: 30, dds_ventana: "25–30 DDS", etapa: "V7–V9" }
+    function leerDdsEtapa(t) {
+        var s = lineasDe(t).join(' ').replace(/\(\s*\d+\s*[aª]?\s*\.?\s*\)/gi, '').trim();
+        var partes = s.split('/');
+        var m = (partes[0] || '').match(/(\d+)\s*(?:[–—-]\s*(\d+))?\s*DDS/i);
+        if (!m) return null;
+        var ini = Number(m[1]), fin = m[2] ? Number(m[2]) : ini;
+        var etapa = partes.slice(1).join('/').trim()
+            .replace(/\b([VR][A-Z0-9]*)\s*[-–—]\s*([VR][A-Z0-9]*)\b/g, '$1–$2');
+        return { dds_inicio: ini, dds_fin: fin, dds_ventana: (ini === fin ? ini : ini + '–' + fin) + ' DDS', etapa: etapa };
+    }
+    function leerPlanExcel(libro) {
+        var hoja = libro.Sheets[libro.SheetNames[0]];
+        var filas = XLSX.utils.sheet_to_json(hoja, { header: 1, defval: '', raw: false });
+        var avisos = [], cab = -1, col = {};
+        for (var i = 0; i < filas.length && cab < 0; i++) {
+            var t = filas[i].map(function (c) { return String(c).trim(); });
+            if (t.some(function (c) { return /producto/i.test(c); }) && t.some(function (c) { return /dosis/i.test(c); })) {
+                cab = i;
+                t.forEach(function (c, j) {
+                    if (/^(#|n[uú]m)/i.test(c)) col.num = j;
+                    else if (/dds|etapa/i.test(c)) col.dds = j;
+                    else if (/categor/i.test(c)) col.cat = j;
+                    else if (/producto/i.test(c)) col.prod = j;
+                    else if (/dosis/i.test(c)) col.dosis = j;
+                    else if (/observ/i.test(c)) col.obs = j;
+                });
+            }
+        }
+        if (cab < 0 || col.dds == null || col.prod == null) {
+            return { filas: [], avisos: ['No se encontró la fila de títulos (DDS / Etapa, Categoría, Producto, Dosis). Usa la plantilla.'] };
+        }
+        if (col.num == null) avisos.push('El archivo no tiene columna "#": las aplicaciones se numeraron en orden. Si se agrega o quita una fila en medio, los números cambian.');
+        var res = [], orden = 0;
+        filas.slice(cab + 1).forEach(function (f, k) {
+            var nFila = cab + k + 2;   // número de fila en Excel
+            if (!String(f[col.prod] || '').trim()) return;   // fila de sección o vacía
+            orden++;
+            var d = leerDdsEtapa(f[col.dds]);
+            var fila = {
+                num: col.num != null ? (String(f[col.num]).trim() === '' ? '' : Number(f[col.num])) : orden,
+                dds_inicio: d ? d.dds_inicio : '', dds_fin: d ? d.dds_fin : '', dds_ventana: d ? d.dds_ventana : '', etapa: d ? d.etapa : '',
+                categoria: col.cat != null ? lineasDe(f[col.cat]).join(' ') : '',
+                producto: unirLineas(f[col.prod]),
+                dosis: col.dosis != null ? unirLineas(f[col.dosis]) : '',
+                observacion: col.obs != null ? lineasDe(f[col.obs]).join(' ') : '',
+                filaExcel: nFila
+            };
+            if (!d) avisos.push('Fila ' + nFila + ': no se entiende "' + lineasDe(f[col.dds]).join(' ') + '". Debe ser como "25–30 DDS / V7–V9".');
+            if (!fila.categoria) avisos.push('Fila ' + nFila + ': falta la categoría.');
+            res.push(fila);
+        });
+        return { filas: res, avisos: avisos };
+    }
+
     function validarPlan(filas, vigente) {
         var vistos = {}, errores = 0, cambios = 0;
         var porNum = {};
@@ -373,9 +442,9 @@
         var resultado = filas.map(function (f) {
             var probs = [];
             var num = Number(f.num), ini = Number(f.dds_inicio), fin = Number(f.dds_fin);
-            if (!f.num && f.num !== 0) probs.push('Falta el #');
+            if (f.num === '' || f.num == null || !Number.isInteger(num) || num < 1) probs.push('Falta el # (número entero)');
             else if (vistos[num]) probs.push('# repetido: ya existe el ' + num);
-            if (!Number.isInteger(ini) || !Number.isInteger(fin)) probs.push('DDS debe ser número entero');
+            if (f.dds_inicio === '' || !Number.isInteger(ini) || !Number.isInteger(fin)) probs.push('No se entienden los DDS');
             else if (fin < ini) probs.push('DDS fin menor que inicio');
             if (!String(f.producto || '').trim()) probs.push('Falta el producto');
             vistos[num] = true;
@@ -386,7 +455,8 @@
                 if (antes.producto !== f.producto) dif.push('producto');
                 if (antes.dosis !== f.dosis) dif.push('dosis');
                 if (antes.dds_inicio !== ini || antes.dds_fin !== fin) dif.push('DDS');
-                if (dif.length) cambio = 'Cambia ' + dif.join(' y ') + ' vs v' + vigente.version;
+                if (antes.categoria !== f.categoria) dif.push('categoría');
+                if (dif.length) cambio = 'Cambia ' + dif.join(', ') + ' vs v' + vigente.version + (dif.indexOf('producto') >= 0 ? ' (antes: ' + antes.producto + ')' : '');
             } else if (!probs.length && vigente && !antes) {
                 cambio = 'Nueva respecto a v' + vigente.version;
             }
@@ -394,7 +464,9 @@
             if (cambio) cambios++;
             return { fila: f, problemas: probs, cambio: cambio};
         });
-        return { filas: resultado, errores: errores, cambios: cambios, validas: filas.length - errores };
+        // Aplicaciones del plan vigente que ya no vienen en el archivo (se quitan al publicar; quedan en el historial)
+        var quitadas = (vigente ? vigente.filas : []).filter(function (f) { return !vistos[Number(f.num)]; });
+        return { filas: resultado, errores: errores, cambios: cambios, validas: filas.length - errores, quitadas: quitadas };
     }
 
     function renderPlanes() {
@@ -405,11 +477,26 @@
         var usan = viverosActivos().filter(function (v) { return v.lugar === p.lugar && v.temporada === p.temporada; });
         var val = p.filas ? validarPlan(p.filas, vigente) : null;
         var siguiente = vigente ? vigente.version + 1 : 1;
-        var historial = D.planes.filter(function (x) { return x.tipo === p.tipo; });
+        var historial = D.planes.filter(function (x) { return x.tipo === p.tipo; }).sort(function (a, b) {
+            return a.lugar + a.temporada === b.lugar + b.temporada ? b.version - a.version : (a.temporada < b.temporada ? 1 : -1);
+        });
+        function tablaPlan(filas, conValidacion) {
+            return '<div class="table-wrap"><table style="min-width:820px"><thead><tr><th>#</th><th>DDS</th><th>Etapa</th><th>Categoría</th><th>Producto</th><th>Dosis</th>' +
+                (conValidacion ? '<th>Validación</th>' : '<th>Observación</th>') + '</tr></thead><tbody>' +
+                filas.map(function (r) {
+                    var f = conValidacion ? r.fila : r;
+                    var clase = conValidacion ? (r.problemas.length ? 'fila-err' : (r.cambio ? 'fila-cambio' : '')) : '';
+                    var ultima = !conValidacion ? esc(f.observacion || '')
+                        : r.problemas.length ? '<span class="valid-err">' + esc(r.problemas.join(' · ')) + '</span>'
+                        : (r.cambio ? '<span class="valid-cambio">' + esc(r.cambio) + '</span>' : '<span class="valid-ok">Correcta</span>');
+                    return '<tr class="' + clase + '"><td><b>' + esc(f.num) + '</b></td><td style="white-space:nowrap">' + esc(f.dds_ventana || (f.dds_inicio + '-' + f.dds_fin)) +
+                        '</td><td>' + esc(f.etapa) + '</td><td>' + esc(f.categoria) + '</td><td>' + esc(f.producto) + '</td><td>' + esc(f.dosis) + '</td><td>' + ultima + '</td></tr>';
+                }).join('') + '</tbody></table></div>';
+        }
 
         return '' +
-            '<header><div class="eyebrow">Planes · datos de ejemplo</div><h1>Cargar plan de temporada</h1>' +
-                '<p class="lead">Sube el archivo que envía el equipo técnico. La app lo valida, muestra las diferencias con el plan vigente y solo lo publica cuando no hay errores.</p></header>' +
+            '<header><div class="eyebrow">Planes</div><h1>Cargar plan de temporada</h1>' +
+                '<p class="lead">Sube el Excel que envía el equipo técnico. La app lo lee, muestra las diferencias con el plan vigente y solo lo publica cuando no hay errores.</p></header>' +
 
             '<section class="row">' +
                 '<div class="card grow-1">' +
@@ -423,8 +510,8 @@
                         '<label class="field">Temporada<select data-bind="planes.temporada">' + opciones(temporadas, p.temporada) + '</select></label>' +
                     '</div>' +
                     '<div class="notice muted">' +
-                    (vigente 
-                        ? '<b style="color:var(--ink)">Plan vigente:</b> versión ' + vigente.version + ' · ' + vigente.filas.length + ' aplicaciones<br>' + esc(vigente.nota || '')
+                    (vigente
+                        ? '<b style="color:var(--ink)">Plan vigente:</b> versión ' + vigente.version + ' · ' + vigente.filas.length + ' aplicaciones'
                         : '<b style="color:var(--ink)">Sin plan vigente</b> para esta combinación.') +
                     '<br>' + (usan.length ? 'Lo usan ' + usan.length + ' vivero(s): ' + usan.map(function (v) { return esc(v.nombre); }).join(', '): 'Ningún vivero activo lo usa todavía.') +
                 '</div>' +
@@ -437,19 +524,19 @@
                     '<svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#1B5E20" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path>' +
                         (p.archivo ? '<path d="M9 14l2 2 4-4"></path>' : '<path d="M12 18v-6"></path><path d="M9 15l3-3 3 3"></path>') + '</svg>' +
                     (p.archivo
-                        ? '<div class="dropzone-file">' + esc(p.archivo) + '</div><div class="kpi-sub">' + p.filas.length + ' filas leídas</div>'
-                        : '<div style="font-weight:600">Arrastra aquí el Excel o CSV del plan</div><div class="kpi-sub">o elígelo desde tu computadora</div>') +
+                        ? '<div class="dropzone-file">' + esc(p.archivo) + '</div><div class="kpi-sub">' + p.filas.length + ' aplicaciones leídas</div>'
+                        : '<div style="font-weight:600">Arrastra aquí el Excel del plan</div><div class="kpi-sub">o elígelo desde tu computadora</div>') +
                     '<label class="btn">' + (p.archivo ? 'Cambiar archivo' : 'Elegir archivo') +
                         '<input type="file" accept=".xlsx,.xls,.csv" data-action="plan-archivo" class="oculto"></label>' +
                 '</div>' +
                 '<div style="display:flex;flex-wrap:wrap;gap:14px">' +
-                    '<a href="#/planes" data-action="plan-plantilla">Descargar plantilla vacía (.csv)</a>' +
-                    (p.archivo ? '<a href="#/planes" data-action="plan-quitar">Quitar archivo</a>' : '<a href="#/planes" data-action="plan-ejemplo">Usar archivo de ejemplo</a>') +
+                    '<a href="#/planes" data-action="plan-plantilla">Descargar plantilla (.xlsx)</a>' +
+                    (p.archivo ? '<a href="#/planes" data-action="plan-quitar">Quitar archivo</a>' : '') +
                 '</div>' +
             '</div>' +
         '</section>' +
 
-        (val ? 
+        (val ?
             '<section class="card">' +
                 '<div class="card-head"><h2>3 · Revisión antes de publicar</h2>' +
                     '<div class="field-inline">' +
@@ -458,56 +545,102 @@
                         (val.cambios ? '<span class="pill info">' + val.cambios + ' cambian respecto a la versión ' + (vigente ? vigente.version : '') + '</span>' : '') +
                     '</div>' +
                 '</div>' +
-                '<div class="table-wrap"><table style="min-width:820px"><thead><tr><th>#</th><th>DDS</th><th>Etapa</th><th>Categoría</th><th>Producto</th><th>Dosis</th><th>Validación</th></tr></thead><tbody>' +
-                val.filas.map(function (r) {
-                    var f = r.fila, clase = r.problemas.length ? 'fila-err' : (r.cambio ? 'fila-cambio' : '');
-                    var celda = r.problemas.length ? '<span class="valid-err">' + esc(r.problemas.join(' · ')) + '</span>'
-                        : (r.cambio ? '<span class="valid-cambio">' + esc(r.cambio) + '</span>' : '<span class="valid-ok">Correcta</span>');
-                    return  '<tr class="' + clase + '"><td><b>' + esc(f.num) + '</b></td><td style="white-space:nowrap">' + esc(f.dds_inicio) + '-' + esc(f.dds_fin) +
-                        '</td><td>' + esc(f.etapa) + '</td><td>' + esc(f.categoria) + '</td><td>' + esc(f.producto) + '</td><td>' + esc(f.dosis) + '</td><td>' + celda + '</td></tr>';    
-                }).join('') +
-            '</tbody></table></div>' +
-        '</section>'
-        : '') +
+                (p.avisos || []).map(function (a) { return '<div class="notice warn">' + esc(a) + '</div>'; }).join('') +
+                (val.quitadas.length ? '<div class="notice warn"><b>' + val.quitadas.length + ' aplicación(es) del plan vigente no vienen en el archivo</b> y se quitarán al publicar (quedan en el historial): ' +
+                    val.quitadas.map(function (f) { return '#' + esc(f.num) + ' ' + esc(f.producto); }).join(', ') + '</div>' : '') +
+                tablaPlan(val.filas, true) +
+            '</section>'
+        : (vigente ?
+            '<section class="card"><div class="card-head"><h2>Plan vigente · ' + esc(p.lugar + ' ' + p.temporada) + '</h2><span class="kpi-sub">versión ' + vigente.version + '</span></div>' +
+                tablaPlan(vigente.filas, false) + '</section>' : '')) +
 
         '<section class="row">' +
-            '<div class="card grow-3">' + 
+            '<div class="card grow-3">' +
                 '<h2>' + (val ? '4' : '3') + ' · Publicar</h2>' +
-                '<p class="lead" style="margin:0">Se crea la versión ' + siguiente + ' del plan de ' + esc(p.lugar) + ' ' + esc(p.temporada) +
-                    '. Los registros ya capturados conservan la versión con la que se hicieron, así Power BI no mezcla planes.</p>' +
+                '<p class="lead" style="margin:0">Se publica la versión ' + siguiente + ' del plan de ' + esc(p.lugar) + ' ' + esc(p.temporada) +
+                    '. El plan anterior queda guardado en el historial, y cada registro ya capturado guarda su propia copia del plan.</p>' +
                 '<div class="field-inline">' +
-                    (!val ? '<button type="button" class="btn btn-primary" disabled>Carga un archivo para publicar</button>'
+                    (p.tipo !== 'aplicaciones' ? '<button type="button" class="btn btn-primary" disabled>Todavía no hay planes de riego</button>'
+                        : !val ? '<button type="button" class="btn btn-primary" disabled>Carga un archivo para publicar</button>'
                         : val.errores ? '<button type="button" class="btn btn-primary" disabled>Corrige ' + val.errores + (val.errores === 1 ? ' error' : ' errores') + ' para publicar</button>'
-                        : '<button type="button" class="btn btn-primary" data-action="plan-publicar">Publicar versión ' + siguiente + '</button>') +
-                    '<button type="button" class="btn" data-action="plan-borrador"' + (val ? '' : ' disabled') + '>Guardar como borrador</button>' +
+                        : '<button type="button" class="btn btn-primary" data-action="plan-publicar"' + (estado.guardando ? ' disabled' : '') + '>' +
+                            (estado.guardando ? 'Publicando…' : 'Publicar versión ' + siguiente) + '</button>') +
                 '</div>' +
             '</div>' +
             '<div class="card grow-2">' +
                 '<h2>Historial</h2>' +
                 (historial.length ? '<div class="historial">' + historial.map(function (h){
-                   return '<div><b>' + esc(h.lugar + ' ' + h.temporada) + ' · versión ' + h.version + (h.estado === 'vigente' ? ' · vigente' : '') + '</b><span>' + esc(h.nota || '') + '</span></div>';  
+                   return '<div><b>' + esc(h.lugar + ' ' + h.temporada) + ' · versión ' + h.version + (h.estado === 'vigente' ? ' · vigente' : '') + '</b><span>' + esc(h.nota || '') + '</span></div>';
                 }).join('') + '</div>' : '<div class="kpi-sub">Todavía no hay planes de este tipo.</div>') +
             '</div>' +
         '</section>';
     }
 
-    function cargarArchivoPlan(nombre) {
-        // SUPABASE / DISEÑO: aquí se leería el Excel real (por ejemplo con SheetJS).
-        // Por ahora se usa siempre el archivo de ejemplo para mostrar la validación
-        estado.planes.archivo = nombre || D.planArchivoEjemplo.nombre;
-        estado.planes.filas = D.planArchivoEjemplo.filas;
-        render();
+    // Lee el archivo elegido o arrastrado (Excel o CSV) con SheetJS
+    function cargarArchivoPlan(archivo) {
+        if (!archivo) return;
+        if (!window.XLSX) return toast('No se pudo cargar la herramienta de Excel. Revisa la conexión e intenta de nuevo', true);
+        var lector = new FileReader();
+        lector.onload = function () {
+            try {
+                var r = leerPlanExcel(XLSX.read(new Uint8Array(lector.result), { type: 'array' }));
+                if (!r.filas.length) { toast(r.avisos[0] || 'El archivo no tiene aplicaciones', true); return; }
+                estado.planes.archivo = archivo.name;
+                estado.planes.filas = r.filas;
+                estado.planes.avisos = r.avisos;
+            } catch (e) {
+                toast('No se pudo leer el archivo: ' + e.message, true);
+            }
+            render();
+        };
+        lector.readAsArrayBuffer(archivo);
     }
 
-    function descargarPlantilla(){ 
-        var cab = 'num,dds_inicio,dds_fin,dds_ventana,etapa,categoria,producto,dosis,observacion\n';
-        var ej = '1,0,0,0 DDS,Siembra,Tto. Semilla,Fortenza Maxx,6-8 ml / kg semilla,\n';
-        var blob = new Blob(['' + cab + ej], { type: 'text/csv;charset=utf-8' });
-        var a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = 'plantilla_plan_aplicaciones.csv';
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    function publicarPlan() {
+        var p = estado.planes;
+        if (estado.guardando || !p.filas) return;
+        if (p.tipo !== 'aplicaciones') return toast('Todavía no se pueden publicar planes de riego', true);
+        if (validarPlan(p.filas, planVigente('aplicaciones', p.lugar, p.temporada)).errores) return toast('Corrige los errores antes de publicar', true);
+        var filas = p.filas.map(function (f) {
+            return { num: Number(f.num), dds_inicio: Number(f.dds_inicio), dds_fin: Number(f.dds_fin), dds_ventana: f.dds_ventana, etapa: f.etapa,
+                     categoria: f.categoria, producto: f.producto, dosis: f.dosis, observacion: f.observacion };
+        });
+        estado.guardando = true;
+        render();
+        // SUPABASE: publicar_plan guarda el plan anterior en plan_historial y publica este, todo o nada
+        SB.cliente.rpc('publicar_plan', { p_temporada: p.temporada, p_lugar: p.lugar, p_filas: filas }).then(function (res) {
+            if (res.error) { estado.guardando = false; render(); return toast(errorGuardar(res.error), true); }
+            return SB.cargarPlanes().then(function (planes) {
+                estado.guardando = false;
+                D.planes = planes;
+                p.archivo = null; p.filas = null; p.avisos = [];
+                toast('Plan publicado: ' + res.data + ' aplicaciones de ' + p.lugar + ' ' + p.temporada);
+                render();
+            });
+        }).catch(function (e) {
+            estado.guardando = false;
+            render();
+            toast('Se publicó, pero no se pudo recargar el plan. Recarga la página (' + (e && e.message || e) + ')', true);
+        });
+    }
+
+    // Plantilla con el mismo formato del plan del equipo técnico, más la columna "#"
+    function descargarPlantilla(){
+        if (!window.XLSX) return toast('No se pudo cargar la herramienta de Excel. Revisa la conexión e intenta de nuevo', true);
+        var filas = [
+            ['PLAN DE PROTECCIÓN DE VIVEROS'],
+            ['CICLO: (escribe el ciclo)'],
+            ['#', 'DDS / Etapa', 'Categoría', 'Producto / I.A.', 'Dosis', 'OBSERVACIÓN'],
+            ['', 'PRE-SIEMBRA / SIEMBRA (0–3 DDS)'],
+            [1, '0 DDS / Siembra', 'Tto. de Semilla', 'Fortenza Maxx\n(Thiamethoxam + Cyantraniliprole\n+ Fludioxonil + Metalaxyl-M)', '6–8 ml / Kg semilla', ''],
+            ['', 'V2 – V4 (8–18 DDS)'],
+            [2, '15–18 DDS / V4–V5 (2a.)', 'Plaga — Spiroplasma (2da)', 'Muralla\nVayego', '0.15 L / mz\n0.15 L / mz', 'Aplicación opcional según presión']
+        ];
+        var hoja = XLSX.utils.aoa_to_sheet(filas);
+        hoja['!cols'] = [{ wch: 5 }, { wch: 26 }, { wch: 30 }, { wch: 40 }, { wch: 22 }, { wch: 30 }];
+        var libro = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(libro, hoja, 'PLAN ACTIVO');
+        XLSX.writeFile(libro, 'plantilla_plan_aplicaciones.xlsx');
     }
 
     //---------------------------------------------------------------------
@@ -1732,7 +1865,7 @@
         obj[partes[partes.length - 1]] = valor;
     }
 
-    var PENDIENTES_FASE2 = ['plan-publicar', 'plan-borrador', 'sync-ahora'];
+    var PENDIENTES_FASE2 = ['sync-ahora'];
 
     //clics
     vista.addEventListener('click', function (e) {
@@ -1744,11 +1877,9 @@
         if (PENDIENTES_FASE2.indexOf(acc) >= 0) return toast('Esto todavía no se guarda en Supabase: llega en la fase 2', true);
         switch (acc) {
             case 'plan-tipo' : estado.planes.tipo = val; estado.planes.archivo = null; estado.planes.filas = null; render(); break;
-            case 'plan-ejemplo': e.preventDefault(); cargarArchivoPlan(); break;
-            case 'plan-quitar': e.preventDefault(); estado.planes.archivo = null; estado.planes.filas = null; render(); break;
+            case 'plan-quitar': e.preventDefault(); estado.planes.archivo = null; estado.planes.filas = null; estado.planes.avisos = []; render(); break;
             case 'plan-plantilla': e.preventDefault(); descargarPlantilla(); break;
-            case 'plan-publicar': toast('Diseño: aqui se guardaría la nueva versión en Supabase'); break;
-            case 'plan-borrador': toast('Diseño: aquí se guardaría el borrador en Supabase'); break;
+            case 'plan-publicar': publicarPlan(); break;
             case 'sync-ahora': toast('Diseño: aquí se llamaría a la Edge Function de sincronización'); break;
             case 'sync-accion':
                 if (val === 'Vincular') { estado.viveros.form = formVivero(viveroPorId(Number(el.getAttribute('data-id')))); location.hash = '#/viveros'; break; }
@@ -1841,7 +1972,7 @@
     // Selects y fechas: cambian el estado y vuelven a dibujar 
     vista.addEventListener('change', function (e) {
         var el = e.target;
-        if (el.getAttribute('data-action') === 'plan-archivo' && el.files && el.files[0]) { cargarArchivoPlan(el.files[0].name); return; }
+        if (el.getAttribute('data-action') === 'plan-archivo' && el.files && el.files[0]) { cargarArchivoPlan(el.files[0]); el.value = ''; return; }
         if (el.getAttribute('data-action') === 'usr-rol') { cambiarRolUsuario(el.getAttribute('data-id'), el.value); return; }
         var b = el.getAttribute('data-bind');
         if (!b) return;
@@ -1867,7 +1998,7 @@
         });
         dz.addEventListener('drop', function (e) {
             var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-            if (f) cargarArchivoPlan(f.name);
+            if (f) cargarArchivoPlan(f);
         });
     }
 
