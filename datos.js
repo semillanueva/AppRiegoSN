@@ -1,3 +1,5 @@
+const { version } = require("react");
+
 /* ============================================================
    Bitácora Viveros — conexión con Supabase (fase 1)
    1. Pide correo y contraseña (o la contraseña nueva si viene de
@@ -216,24 +218,84 @@
     }
 
     function salir() {
-        sb.auth.signOut().then(function () { location.replace(location.pathname); });
+        // Al salir se borra la copia de los datos guardada en el dispositivo
+        (usuarioId ? Local.borrarUsuario(usuarioId) : Promise.resolve()).catch(function () {}).then(function () {
+            return sb.auth.signOut();
+            }).then (function () { location.replace(location.pathname); }, function () {location.replace(location.pathname); });
     }
 
-    // ---------------- Cargar datos y arrancar la app ----------------
+    // ---------------- Modo sin señal ----------------
+    var usuarioIs = null; // usuario de la sesión (o el último que entró, si se abre sin señal)
+
+    // guarda en el dispositivo una copia de los datos (sin los registros pendientes: esos están en la cola)
+    function guardarCache() {
+        if (!usuarioId || !window.DATA) return Promise.resolve();
+        var copia = JSON.parse(JSON.stringify(window.DATA));
+        copia.registro_riego = copia.registro_reigo.filter(function (r) { return !r.pendiente; });
+        copia.registro_aplicaciones = copia.registro_aplicaciones.filter(function (r) { return !r.penientes; });
+        delete copia.desdeCache;
+        return Local.guardarCache(usuarioId, { guardado: window.DATA.desdeCache || new Date().toISOString(), data: copia })
+            .catch(function (e) { console.warn('No se pudo guardar la copia sin señal', e); });
+    }
+
+    // Registros de la cola que todavía no están en Supabase: se muestran como "Sin enviar"
+    function agregarPendientes(data, cola) {
+        cola.forEach(function (it) {
+            var lista = it.table === 'registros_riegos' ? data.registro_riegos : data.registro_aplicaciones;
+            if (lista.some(function (r) { return r.submission_id === it.fila.submission_idq; })) return;
+            var r = (it.tabla === 'registro_riegos' ? mapRiego: mapAplicacion)(it.fila);
+            r.pendiente = true;
+            r.correcciones = [];
+            lista.push(r);
+        });
+        data.pendientesEnvio = cola.length;
+    }
+
+    function arrancarApp() {
+        window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, mapVivero: mapVivero,
+                      cargarPlanes: cargarPlanes, guardarCache: guardarCache, salir: salir };
+        document.body.classList.remove('sin-sesion');
+        if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');
+        var s = document.createElement('script');
+        s.scr = 'app.js' + (VERSION ? '?v=' + VERSION : '');
+        document.body.appendChild(s);
+    }
+
+    // Sin señal: abr con la última copia guardad en este dispositivo
+    function abrirSinSenal(uid) {
+        return (uid ? Promise.resolve(uid) : Local.ultimoUsuario()).then(function (id) {
+            if (!id) return null;
+            return Primise.all([Local.leerCache(id), Local.cola(id)]).then(function (r) { return r[0] ? { id: id, cache: r[0], cola: r[1] }: null; });
+        }).catch(function () { return null; }).then(function (x) {
+            if (!x) {
+                return pantalla('<div class="notice warn">No hay señal y este dispositivo no tiene datos guardados. ' +
+                    'Abre la app una vez con señal para poder usuarla sin conexión.</div>' +
+                    '<button type="button" class="btn btn-primary" onclick="location.reload()">Intentar de nuevo</button>');
+            }
+            usuarioId = x.id;
+            window.DATA = x.cache.data;
+            window.DATA.desdeCache = x.cache.guardado;
+            agregarPendientes(window.DATA, x.cola);
+            arrancarApp();
+        });
+    }
+
+    // ---------------- Cargar datos y arrancar la app --------------------------
     function iniciar(user) {
-        pantalla('<div class="kpi-sub">Cargando datos…</div>');
-        sb.from('perfiles').select('*').eq('user_id', user.id).maybeSingle().then(function (res) {
-            if (res.error) return errorCarga(res.error);
+        usuarioId = user.id;
+        pantalla('<div class="kpi-sub">Cargando datos...</div>');
+        Local.conTiempo(sb.from('perfiles').select('*').eq('user_id', user.id).maybeSingle(), 20000).then(function (res) {
+            if (res.error) throw res.error;
             var perfil = res.data;
             if (!perfil || !perfil.activo) return sinAcceso(user);
 
             // SUPABASE: cada consulta solo devuelve lo que las reglas RLS dejan ver a este usuario
-            return Promise.all([
+            return Local.conTiempo(Promise.all([
                 traerTodo('viveros'), cargarPlanes(), traerTodo('registro_riegos'), traerTodo('registro_aplicaciones'),
                 sb.from('roles').select('*').order('creado_en'), sb.from('perfiles').select('*').order('nombre'),
                 sb.from('studies').select('study_dbid, study_name, trial_carpeta').order('study_dbid'),
-                traerTodo('registro_correcciones')
-            ]).then(function (r) {
+                traerTodo('registro_correcciones'), Local.cola(user.id)
+            ]), 45000).then(function (r) {
                 [r[4], r[5], r[6]].forEach(function (x) { if (x.error) throw x.error; });
                 r[5].data.forEach(function (p) { nombres[p.user_id] = p.nombre; });
 
@@ -257,7 +319,6 @@
                     }),
                     viveros: r[0].map(mapVivero).filter(function (v) { return v.fecha_siembra; }),
                     planes: r[1],
-                    planArchivoEjemplo: { nombre: '(sin archivo de ejemplo)', filas: [] },
                     registro_riegos: r[2].map(mapRiego).map(conCorrecciones('registro_riegos')),
                     registro_aplicaciones: r[3].map(mapAplicacion).map(conCorrecciones('registro_aplicaciones')),
                     // Todavía no hay datos reales de la subida a BMS en la app (llega con la Edge Function)
@@ -269,22 +330,26 @@
                         return { study_dbid: s.study_dbid, nombre: s.trial_carpeta || s.study_name, temporada: temporadaDe(s.trial_carpeta || s.study_name) };
                     })
                 };
-                window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, mapVivero: mapVivero, cargarPlanes: cargarPlanes, salir: salir };
-
-                document.body.classList.remove('sin-sesion');
-                if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');
-                var s = document.createElement('script');
-                s.src = 'app.js' + (VERSION ? '?v=' + VERSION : '');
-                document.body.appendChild(s);
+                guardarCache();                        // copia para abrir sin señal
+                agregarPendientes(window.DATA, r[8]);  // lo que quedó sin enviar en este dispositivo
+                arrancarApp();
             });
-        }).catch(errorCarga);
+        }).catch(function (err) {
+            // Sin señal (o muy débil): se abre con la copia guardada en el dispositivo
+            if (Local.esSinSenal(err)) return abrirSinSenal(user.id);
+            errorCarga(err);
+        });
     }
 
     // ---------------- Inicio ----------------
-    sb.auth.getSession().then(function (res) {
-        var sesion = res.data && res.data.session;
-        if (sesion && vieneDeCorreo) return mostrarNuevaClave(sesion.user);
-        if (sesion) return iniciar(sesion.user);
-        mostrarEntrada();
-    });
+    if (!navigator.onLine) {
+        abrirSinSenal(null);
+    } else {
+        Local.conTiempo(sb.auth.getSession(), 10000).then(function (res) {
+            var sesion = res.data && res.data.session;
+            if (sesion && vieneDeCorreo) return mostrarNuevaClave(sesion.user);
+            if (sesion) return iniciar(sesion.user);
+            mostrarEntrada();
+        }, function () { abrirSinSenal(null); });
+    }
 })();

@@ -1101,7 +1101,7 @@
                 }).join('') +
                 (r.anulado ? '<div style="margin-top:4px"><span class="pill err">Anulado</span> <span class="kpi-sub">' + esc(r.motivo_anulacion) +
                     ' · ' + esc(r.anulado_por) + ', ' + ddmm(deISO(r.anulado_en.slice(0, 10))) + ' ' + horaDe(r.anulado_en) + '</span></div>' : '');
-            var acciones = r.anulado ? '' :
+            var acciones = r.pendiente ? '<span class="pill warn">Sin enviar</span>' : r.anulado ? '' :
                 (puede('corregir') ? '<button type="button" class="btn btn-sm" data-action="reg-corregir" data-valor="' + id + '">Corregir</button> ' : '') +
                 (puede('anular') ? '<button type="button" class="btn btn-sm" data-action="reg-anular" data-valor="' + id + '">Anular</button>' : '');
             return '<tr class="' + (r.anulado ? 'fila-anulada' : x.problema ? 'fila-err' : '') + '">' +
@@ -1451,28 +1451,79 @@
             tabla = 'registro_aplicaciones';
             fila = filaAplicacionBD(c, v);
         }
+        // Sin señal: se guarda en el dispositivo y se envía solo cuando vuelva la señal
+        if (!navigator.onLine) return guardarSinSenal(tabla, fila, c);
         estado.guardando = true;
         render();
         // SUPABASE: insert con el submission_id del formulario. Si se reintenta, no se duplica.
-        SB.cliente.from(tabla).insert(fila).select().single().then(function (res) {
+        Local.conTiempo(SB.cliente.from(tabla).insert(fila).select().single(), 15000).then(function (res) {
             estado.guardando = false;
             if (res.error && res.error.code === '23505') {
                 toast('Este registro ya estaba guardado');
+            } else if (res.error && Local.esSinSenal(res.error)) {
+                return guardarSinSenal(tabla, fila, c);
             } else if (res.error) {
                 render();
-                var sinSenal = !navigator.onLine || /fetch|network/i.test(res.error.message);
-                return toast(sinSenal ? 'Sin señal: el registro NO se guardó. Intenta de nuevo cuando tengas conexión'
-                                      : 'No se guardó: ' + res.error.message, true);
+                return toast('No se guardó: ' + res.error.message, true);
             } else {
                 (tabla === 'registro_riegos' ? D.registro_riegos : D.registro_aplicaciones)
                     .push(tabla === 'registro_riegos' ? SB.mapRiego(res.data) : SB.mapAplicacion(res.data));
+                SB.guardarCache();
                 toast('Registro guardado');
             }
             // Se limpia TODO, incluido el vivero, para que no se repita el mismo registro por accidente.
             estado.captura = nuevaCaptura(c.modo);
             render();
             window.scrollTo(0, 0);
+        }, function () {
+            // Señal muy débil (no respondió a tiempo): a la cola. Si sí había llegado, al reenviar no se duplica.
+            estado.guardando = false;
+            guardarSinSenal(tabla, fila, c);
         });
+    }
+
+    // ---------------- Modo sin señal ----------------
+    // Guarda el registro en la cola del dispositivo y lo muestra como "Sin enviar"
+    function guardarSinSenal(tabla, fila, c) {
+        Local.encolar(yo.id, tabla, fila).then(function () {
+            var r = tabla === 'registro_riegos' ? SB.mapRiego(fila) : SB.mapAplicacion(fila);
+            r.pendiente = true;
+            r.correcciones = [];
+            (tabla === 'registro_riegos' ? D.registro_riegos : D.registro_aplicaciones).push(r);
+            D.pendientesEnvio++;
+            estado.guardando = false;
+            toast('Sin señal: guardado en este dispositivo. Se envía solo cuando vuelva la señal');
+            estado.captura = nuevaCaptura(c.modo);
+            render();
+            window.scrollTo(0, 0);
+        }, function (e) {
+            estado.guardando = false;
+            render();
+            toast('No se pudo guardar en el dispositivo: ' + (e && e.message || e), true);
+        });
+    }
+
+    // Envía la cola. Cada registro que llega a Supabase reemplaza a su copia "Sin enviar".
+    var enviando = false;
+    function enviarPendientes() {
+        if (enviando || !navigator.onLine || !D.pendientesEnvio) return;
+        enviando = true;
+        Local.enviar(SB.cliente, yo.id, function (tabla, filaBD) {
+            var lista = tabla === 'registro_riegos' ? D.registro_riegos : D.registro_aplicaciones;
+            var nuevo = tabla === 'registro_riegos' ? SB.mapRiego(filaBD) : SB.mapAplicacion(filaBD);
+            nuevo.correcciones = [];
+            for (var i = 0; i < lista.length; i++) if (lista[i].submission_id === nuevo.submission_id) { lista[i] = nuevo; return; }
+            lista.push(nuevo);
+        }).then(function (r) {
+            enviando = false;
+            D.pendientesEnvio = r.quedan;
+            if (r.enviados) {
+                SB.guardarCache();
+                toast(r.enviados + (r.enviados === 1 ? ' registro enviado' : ' registros enviados') + (r.quedan ? ' · faltan ' + r.quedan : ''));
+            }
+            if (r.error) toast('Un registro no se pudo enviar: ' + r.error, true);
+            render();
+        }, function () { enviando = false; });
     }
 
     // Fila para registro_riegos, con los nombres de columna reales
@@ -1845,9 +1896,9 @@
     function render() {
         var r = rutaActual(), permiso = PERMISO_RUTA[r];
         // Si el rol no tiene permiso para esta pantalla, se avisa en lugar de mostrarla
-        vista.innerHTML = permiso && !puede(permiso)
+        vista.innerHTML = avisoSinSenal() + (permiso && !puede(permiso)
             ? '<div class="notice warn">Tu rol (' + esc(nombreRol(yo)) + ') no tiene acceso a esta pantalla. <a href="#/panel">Ir al Panel</a></div>'
-            : rutas[r]();
+            : rutas[r]());
         document.querySelectorAll('.nav-links a').forEach(function (a) {
             var p = PERMISO_RUTA[a.getAttribute('data-route')];
             a.classList.toggle('oculto', !!p && !puede(p));
@@ -1857,6 +1908,16 @@
         });
         pintarUsuario();
         enlazarDropzone();
+    }
+
+    // Aviso cuando la app se abrió sin señal, con los datos guardados en el dispositivo
+    function avisoSinSenal() {
+        if (!D.desdeCache) return '';
+        var m = String(D.desdeCache), d = new Date(m);
+        var cuando = isNaN(d) ? '' : ' del ' + ddmm(d) + ' a las ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+        return '<div class="notice warn"><b>' + (estado.enLinea ? 'Volvió la señal.' : 'Sin señal.') + '</b> ' +
+            (estado.enLinea ? 'Recarga la página para ver los datos al día.' :
+                'Estás viendo los datos guardados' + cuando + '. Lo que registres se envía solo cuando vuelva la señal; corregir, anular, viveros, planes y usuarios necesitan señal.') + '</div>';
     }
 
     function asignar(ruta, valor) {
@@ -2002,10 +2063,15 @@
         });
     }
 
-    window.addEventListener('online', function () { estado.enLinea = true; if (rutaActual() === 'captura') render(); });
-    window.addEventListener('offline', function () { estado.enLinea = false; if (rutaActual() === 'captura') render(); });
+    window.addEventListener('online', function () { estado.enLinea = true; render(); enviarPendientes(); });
+    window.addEventListener('offline', function () { estado.enLinea = false; render(); });
+    setInterval(enviarPendientes, 60000);   // por si el aviso de "online" no llega (señal que va y viene)
     window.addEventListener('hashchange', function () { render(); vista.focus(); window.scrollTo(0, 0); });
 
-    document.getElementById('btnSalir').addEventListener('click', function () { SB.salir(); });
-    render();  
+    document.getElementById('btnSalir').addEventListener('click', function () {
+        if (D.pendientesEnvio) return toast('Hay ' + D.pendientesEnvio + ' registro(s) sin enviar. Espera a tener señal antes de salir', true);
+        SB.salir();
+    });
+    render();
+    enviarPendientes();
 })();
