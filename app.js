@@ -16,6 +16,8 @@
     // Correcciones guardadas en Supabase: "antes" llega como registro completo y se muestra como resumen
     D.registro_riegos.forEach(function (r) { textoCorrecciones(r, 'riego'); });
     D.registro_aplicaciones.forEach(function (r) { textoCorrecciones(r, 'apli'); });
+    // Copia guardada antes de la sincronización real: se ignora su "sync" de ejemplo
+    if (!D.sync || !('enCurso' in D.sync)) D.sync = { corrida: null, resultados: [], noches: [], enCurso: false };
 
     //---------------  Utilidades ----------------------------------
     function esc(s) { 
@@ -261,8 +263,8 @@
             var p = planVigente('aplicaciones', v.lugar, v.temporada);
             if (p && p.nota && /provisional/i.test(p.nota) && avisosPlan.indexOf(p) < 0) avisosPlan.push(p);
         });
-        var r = D.sync.resultados;
-        var ok = r.filter(function (x) { return x.estado === 'ok'; }).length;
+        var r = D.sync.resultados.filter(function (x) { return ids.indexOf(x.vivero_id) >= 0; });   // los viveros del filtro
+        var ok = r.filter(function (x) { return x.estado === 'ok' || x.estado === 'sin_cambios'; }).length;
 
         var etiquetaEstado = {
             atrasada: function (c) { return '<span class="pill err">Atrasada ' + c.diasAtraso + (c.diasAtraso === 1 ? ' día': ' días') + '</span>'; },
@@ -323,8 +325,10 @@
                     '<div class="stack grow-2">' +
                         '<div class="card">' +
                         '<h2>Última corrida a BMS</h2>' +
-                        '<div style="display:flex;align-items:baseline;gap:10px"><div class="kpi-value ' + (ok === r.length ? 'good' : 'bad') + '" style="font-size:28px">' + ok + ' de ' + r.length + '</div><div class="kpi-sub">viveros sin errores</div></div>' +
-                        '<div class="kpi-sub">Hoy a las ' + D.sync.corrida.hora + ' · ' + D.sync.corrida.duracion + '</div>' +
+                        (D.sync.corrida && r.length
+                            ? '<div style="display:flex;align-items:baseline;gap:10px"><div class="kpi-value ' + (ok === r.length ? 'good' : 'bad') + '" style="font-size:28px">' + ok + ' de ' + r.length + '</div><div class="kpi-sub">viveros sin errores</div></div>' +
+                              '<div class="kpi-sub">' + esc(textoCorrida()) + '</div>'
+                            : '<div class="kpi-sub">Todavía no hay subidas a BMS para estos viveros.</div>') +
                         (puede('sync') ? '<a class="btn btn-outline-green" href="#/sync">Ver detalle de sincronización</a>' : '') +
                     '</div>' +
                     '<div class="card">' +
@@ -646,59 +650,117 @@
     //---------------------------------------------------------------------
     // PANTALLA 3 · SINCRONIZACIÓN BMS
     // --------------------------------------------------------------------
+    // Estado de un vivero en la sincronización (pantalla Sync, Panel y Detalle)
+    var EST_SYNC = {
+        ok: { txt: 'Subido', cls: 'ok' }, sin_cambios: { txt: 'Sin cambios', cls: 'ok' }, error: { txt: 'Falló', cls: 'err' },
+        sin_vincular: { txt: 'Sin estudio vinculado', cls: 'warn' }, pendiente: { txt: 'En cola', cls: 'info' }, procesando: { txt: 'Subiendo…', cls: 'info' }
+    };
+    function estadoSync(x) {
+        if (x.estado === 'pendiente' && x.error) return { txt: 'Falló · se reintenta a las ' + x.reintento, cls: 'warn' };
+        return EST_SYNC[x.estado] || { txt: x.estado, cls: 'info' };
+    }
+    function cuandoSync(x) { return x.en ? ddmm(deISO(x.en.slice(0, 10))) + ' ' + horaDe(x.en) : ''; }
+    function textoCorrida() {
+        var c = D.sync.corrida;
+        return (c.origen === 'manual' ? 'Manual' : 'Nocturna') + ' · ' + (c.hoy ? 'hoy' : 'el ' + c.fecha) + ' a las ' + c.hora + ' · ' + c.duracion;
+    }
+
     function renderSync() {
-        var r = D.sync.resultados;
-        var ok = r.filter(function (x) { return x.estado === 'ok'; }).length;
-        var err = r.filter(function (x) { return x.estado === 'error'; }).length;
-        var sin = r.filter(function (x) { return x.estado === 'sin_vincular'; }).length;
-        var est = {
-            ok: { txt: 'Subido', cls: 'ok', accion: 'Ver archivos' },
-            error: { txt: 'Falló', cls: 'err', accion: 'Reintentar' },
-            sin_vincular: { txt: 'Sin estudio vinculado', cls: 'warn', accion: 'Vincular'}
-        };
+        var c = D.sync.corrida;
+        var porVivero = {};
+        D.sync.resultados.forEach(function (x) { porVivero[x.vivero_id] = x; });
+        var lista = viverosActivos().sort(porNombre);
+        var n = { ok: 0, err: 0, sin: 0, cola: 0 };
+        lista.forEach(function (v) {
+            var x = porVivero[v.id];
+            if (!x) return;
+            if (x.estado === 'ok' || x.estado === 'sin_cambios') n.ok++; else if (x.estado === 'error') n.err++;
+            else if (x.estado === 'sin_vincular') n.sin++; else n.cola++;
+        });
+        var ocupado = D.sync.enCurso || estado.guardando;
 
         return '' +
             '<header class="page-head">' +
-                '<div><div class="eyebrow">Sincronización · datos de ejemplo</div><h1>Supabase -> BMS</h1></div>' +
-                '<button type="button" class="btn btn-primary" data-action="sync-ahora">Sincronizar ahora</button>' +
+                '<div><div class="eyebrow">Sincronización</div><h1>Supabase -> BMS</h1></div>' +
+                '<button type="button" class="btn btn-primary" data-action="sync-ahora"' + (ocupado ? ' disabled' : '') + '>' +
+                    (D.sync.enCurso ? 'Sincronizando…' : 'Sincronizar ahora') + '</button>' +
             '</header>' +
 
             '<section class="flujo" aria-label="Cómo viajan los datos">' +
-                '<div class="nodo"><div class="eyebrow">Origen</div><b>Supabase</b><small>registro_aplicaciones · registro_riegos</small></div>' +
+                '<div class="nodo"><div class="eyebrow">Origen</div><b>Supabase</b><small>registro_aplicaciones · registro_riegos (sin anulados)</small></div>' +
                 '<div class="flecha" aria-hidden="true">-></div>' +
-                '<div class="nodo"><div class="eyebrow">Proceso nocturno · 01:00</div><b>Edge Function</b><small>Arma el Excel en código, sin Google Sheets</small></div>' +
-                '<div class="flecha" aria-hidden="true">-></div>' + 
+                '<div class="nodo"><div class="eyebrow">Proceso nocturno · 01:00</div><b>Edge Function</b><small>Arma el Excel de cada vivero, sin Google Sheets</small></div>' +
+                '<div class="flecha" aria-hidden="true">-></div>' +
                 '<div class="nodo"><div class="eyebrow">Destino</div><b>BMS</b><small>CropProtectSchedule · IrrigMethod_text</small></div>' +
             '</section>' +
 
+            (D.sync.enCurso ? '<div class="notice warn"><b>Sincronización en curso.</b> Cada vivero tarda unos segundos; esta pantalla se actualiza sola.</div>' : '') +
+
             '<section class="card">' +
-                '<div class="card-head"><h2>Corrida de hoy, ' + D.sync.corrida.hora + '</h2>' +
-                    '<span class="kpi-sub">' + ok + ' subidos · ' + err + ' con error · ' + sin + ' sin vincular · ' + D.sync.corrida.duracion + '</span></div>' + 
-                '<div class="table-wrap"><table style="min-width:860px"><thead><tr><th>Vivero</th><th>Estudio en BMS</th><th>Aplicaciones</th><th>Riegos</th><th>Estado</th><th><span class="oculto">Accion</span></th></tr></thead><tbody>' +
-                    r.map(function (x) {
-                        var v = viveroPorId(x.vivero_id), e = est[x.estado];
+                '<div class="card-head"><h2>' + (c ? 'Última corrida: ' + esc(textoCorrida()) : 'Todavía no ha corrido la sincronización') + '</h2>' +
+                    '<span class="kpi-sub">' + n.ok + ' al día · ' + n.err + ' con error · ' + n.sin + ' sin vincular' + (n.cola ? ' · ' + n.cola + ' en cola' : '') + '</span></div>' +
+                (lista.length ?
+                '<div class="table-wrap"><table style="min-width:860px"><thead><tr><th>Vivero</th><th>Estudio en BMS</th><th>Aplicaciones</th><th>Riegos</th><th>Estado</th><th><span class="oculto">Acción</span></th></tr></thead><tbody>' +
+                    lista.map(function (v) {
+                        var x = porVivero[v.id], e = x ? estadoSync(x) : { txt: 'Todavía no se ha subido', cls: 'info' };
+                        var accion = !v.study_dbid
+                            ? (puede('viveros') ? '<button type="button" class="btn btn-sm" data-action="sync-accion" data-valor="Vincular" data-id="' + v.id + '">Vincular</button>' : '<span class="kpi-sub">Falta vincularlo en Viveros</span>')
+                            : '<button type="button" class="btn btn-sm" data-action="sync-vivero" data-id="' + v.id + '"' + (ocupado ? ' disabled' : '') + '>Subir de nuevo</button>';
                         return '<tr><td><a class="mono" href="#/vivero/' + v.id + '">' + esc(v.nombre) + '</a></td>' +
-                            '<td class="kpi-sub">' + (v.study_dbid ? 'Estudio ' + v.study_dbid + ' · instancia confirmada' : 'Sin asignar') + '</td>' +
-                            '<td>'  + (x.ap_filas ? x.ap_filas + ' filas' : '-') + '</td><td>' + (x.r_filas ? x.r_filas + ' filas' : '-') + '</td>' +
-                            '<td><span class="pill ' + e.cls + '">' + e.txt + '</span>' + (x.error ? '<div class="kpi-sub" style="margin-top:4px">' + esc(x.error) + '</div>' : '') + '</td>' +
-                            '<td style="text-align:right"><button type="button" class="btn btn-sm" data-action="sync-accion" data-valor="' + esc(e.accion) + '" data-vivero="' + esc(v.nombre) + '" data-id="' + v.id + '">' + e.accion + '</button></td></tr>';
+                            '<td class="kpi-sub">' + (v.study_dbid ? 'Estudio ' + v.study_dbid + (x && x.instance_id === v.study_dbid ? ' · instancia confirmada' : '') : 'Sin asignar') + '</td>' +
+                            '<td>' + (x && x.ap_filas != null ? x.ap_filas + ' filas' : '-') + '</td><td>' + (x && x.r_filas != null ? x.r_filas + ' filas' : '-') + '</td>' +
+                            '<td><span class="pill ' + e.cls + '">' + esc(e.txt) + '</span>' +
+                                (x && x.en && x.estado !== 'pendiente' && x.estado !== 'procesando' ? '<div class="kpi-sub" style="margin-top:4px">' + cuandoSync(x) + '</div>' : '') +
+                                (x && x.error ? '<div class="kpi-sub" style="margin-top:4px">' + esc(x.error) + '</div>' : '') + '</td>' +
+                            '<td style="text-align:right">' + accion + '</td></tr>';
                     }).join('') +
-                '</tbody></table></div>' +
+                '</tbody></table></div>'
+                : '<div class="notice muted">No hay viveros activos.</div>') +
             '</section>' +
-            
+
             '<section class="row">' +
-                '<div class="card grow-1"><h2>Últimas 7 noches</h2><div class="lista-simple">' +
+                '<div class="card grow-1"><h2>Últimas 7 noches</h2>' +
+                    (D.sync.noches.length ? '<div class="lista-simple">' +
                     D.sync.noches.map(function (n) {
                         var color = n.nivel === 'ok' ? 'var(--ok-fg)' : n.nivel === 'warn' ? 'var(--warn-fg)' : 'var(--err-fg)';
                         return '<div><span>' + diaCorto(sumarDias(hoy(), -n.dias)) + '</span><b style="color:' + color + '">' + esc(n.res) + '</b></div>';
-                    }).join('') +
-                '</div></div>' +
-                '<div class="card grow-1"><h2>Avisos</h2><div class="historial">' +
-                    '<div><b>Correo si falla un vivero</b><span>Se envía al terminar la corrida, con el vivero y el error de BMS.</span></div>' +
-                    '<div><b>Reintento automático</b><span>Un segundo intento a los 10 minutos si BMS responde con error.</span></div>' +
-                    '<div><b>Vinculación exacta</b><span>Si un vivero no tiene estudio de BMS asignado, no se sube nada hasta vincularlo.</span></div>' +
+                    }).join('') + '</div>'
+                    : '<div class="kpi-sub">Todavía no hay corridas nocturnas.</div>') +
+                '</div>' +
+                '<div class="card grow-1"><h2>Cómo funciona</h2><div class="historial">' +
+                    '<div><b>Cada noche a la 01:00</b><span>Se sube un Excel de aplicaciones y otro de riegos por vivero activo. Lo anulado no se sube.</span></div>' +
+                    '<div><b>Solo lo que cambió</b><span>Si un vivero no tuvo registros nuevos, se marca "Sin cambios" y no se vuelve a subir. "Sincronizar ahora" y "Subir de nuevo" suben todo.</span></div>' +
+                    '<div><b>Reintento automático</b><span>Si BMS responde con error, se vuelve a intentar a los 10 minutos. Si falla otra vez, queda en rojo aquí y en el Panel.</span></div>' +
+                    '<div><b>Vinculación exacta</b><span>Se usa el estudio de BMS elegido en Viveros. Si un vivero no tiene estudio, no se sube nada hasta vincularlo.</span></div>' +
                 '</div></div>' +
             '</section>';
+    }
+
+    // "Sincronizar ahora" (todos) o "Subir de nuevo" (un vivero): quedan en la cola y la función los toma en 1 o 2 minutos
+    function lanzarSync(viveroId) {
+        if (estado.guardando) return;
+        if (!navigator.onLine) return toast('Sin señal: la sincronización necesita conexión', true);
+        estado.guardando = true;
+        render();
+        // SUPABASE: sync_bms_lanzar revisa el permiso "sync" y crea la corrida
+        SB.cliente.rpc('sync_bms_lanzar', viveroId ? { p_vivero: viveroId } : {}).then(function (res) {
+            estado.guardando = false;
+            if (res.error) { render(); return toast(/fetch|network/i.test(res.error.message) ? 'Sin señal: intenta de nuevo' : res.error.message, true); }
+            toast(viveroId ? 'En cola: se sube a BMS en 1 o 2 minutos' : 'Sincronización en cola: empieza en 1 o 2 minutos');
+            return refrescarSync();
+        });
+    }
+    // Vuelve a leer el estado de la sincronización; mientras haya algo en curso, cada 15 segundos
+    var timerSync = null;
+    function refrescarSync() {
+        clearTimeout(timerSync);
+        return SB.cargarSync().then(function (s) {
+            D.sync = s;
+            if (['sync', 'panel', 'vivero'].indexOf(rutaActual()) >= 0 && !estado.guardando) render();
+            if (s.enCurso) timerSync = setTimeout(refrescarSync, 15000);
+        }, function () {
+            if (D.sync.enCurso) timerSync = setTimeout(refrescarSync, 15000);
+        });
     }
 
     // --------------------------------------------------
@@ -944,7 +1006,7 @@
 
         // ---- Última subida a BMS ---
         var sync = D.sync.resultados.filter(function (x) { return x.vivero_id === v.id; })[0];
-        var estSync = { ok: ['ok', 'Subido'], error: ['err', 'Falló'], sin_vincular: ['warn','Sin estudio vinculado'] };
+        var estSync = sync ? estadoSync(sync) : null;
 
         return '' +
             '<header class="page-head">' +
@@ -984,9 +1046,9 @@
                             '<div class="riegos-vivero">' + celdas + '</div></div>' +
                     '<div class="card"><h2>Última subida a BMS</h2>' +
                         (sync
-                            ?   '<div><span class="pill ' + estSync[sync.estado][0] + '">' + estSync[sync.estado][1] + '</span></div>' +
+                            ?   '<div><span class="pill ' + estSync.cls + '">' + esc(estSync.txt) + '</span></div>' +
                                 '<div class="lista-simple">' +
-                                    '<div><span>Corrida</span><b>Hoy ' + D.sync.corrida.hora + '</b></div>' +
+                                    (sync.en ? '<div><span>Cuándo</span><b>' + cuandoSync(sync) + '</b></div>' : '') +
                                     '<div><span>Aplicaciones</span><b>' + (sync.ap_filas || 0) + ' filas</b></div>' +
                                     '<div><span>Riegos</span><b>' + (sync.r_filas || 0) + ' filas</b></div>' +
                                 '</div>' +
@@ -1926,7 +1988,7 @@
         obj[partes[partes.length - 1]] = valor;
     }
 
-    var PENDIENTES_FASE2 = ['sync-ahora'];
+    var PENDIENTES_FASE2 = [];
 
     //clics
     vista.addEventListener('click', function (e) {
@@ -1941,10 +2003,10 @@
             case 'plan-quitar': e.preventDefault(); estado.planes.archivo = null; estado.planes.filas = null; estado.planes.avisos = []; render(); break;
             case 'plan-plantilla': e.preventDefault(); descargarPlantilla(); break;
             case 'plan-publicar': publicarPlan(); break;
-            case 'sync-ahora': toast('Diseño: aquí se llamaría a la Edge Function de sincronización'); break;
-            case 'sync-accion':
-                if (val === 'Vincular') { estado.viveros.form = formVivero(viveroPorId(Number(el.getAttribute('data-id')))); location.hash = '#/viveros'; break; }
-                toast('Diseño: «' + val + '» para ' + el.getAttribute('data-vivero')); break;
+            case 'sync-ahora': lanzarSync(null); break;
+            case 'sync-vivero': lanzarSync(Number(el.getAttribute('data-id'))); break;
+            case 'sync-accion':   // "Vincular": abre el vivero en la pantalla Viveros
+                estado.viveros.form = formVivero(viveroPorId(Number(el.getAttribute('data-id')))); location.hash = '#/viveros'; break;
             case 'cap-lugar':
                 estado.capturaLugar = val;
                 var vSel = viveroPorId(c.viveroId);
@@ -2066,7 +2128,10 @@
     window.addEventListener('online', function () { estado.enLinea = true; render(); enviarPendientes(); });
     window.addEventListener('offline', function () { estado.enLinea = false; render(); });
     setInterval(enviarPendientes, 60000);   // por si el aviso de "online" no llega (señal que va y viene)
-    window.addEventListener('hashchange', function () { render(); vista.focus(); window.scrollTo(0, 0); });
+    window.addEventListener('hashchange', function () {
+        render(); vista.focus(); window.scrollTo(0, 0);
+        if (rutaActual() === 'sync' && navigator.onLine) refrescarSync();
+    });
 
     document.getElementById('btnSalir').addEventListener('click', function () {
         if (D.pendientesEnvio) return toast('Hay ' + D.pendientesEnvio + ' registro(s) sin enviar. Espera a tener señal antes de salir', true);
@@ -2074,4 +2139,5 @@
     });
     render();
     enviarPendientes();
+    if (D.sync.enCurso && navigator.onLine) refrescarSync();
 })();

@@ -140,6 +140,65 @@
         });
     }
 
+    // ---------------- Sincronización con BMS ----------------
+    // Estado actual de cada vivero (su resultado más reciente), la última corrida y las últimas 7 noches
+    var SYNC_VACIO = { corrida: null, resultados: [], noches: [], enCurso: false };
+    function cargarSync() {
+        return sb.from('sync_corridas').select('*').order('inicio', { ascending: false }).limit(40).then(function (rc) {
+            if (rc.error) throw rc.error;
+            if (!rc.data.length) return SYNC_VACIO;
+            var ids = rc.data.map(function (c) { return c.id; });
+            return sb.from('sync_resultados').select('*').in('corrida_id', ids).order('id', { ascending: false }).limit(2000).then(function (rr) {
+                if (rr.error) throw rr.error;
+                return armarSync(rc.data, rr.data);
+            });
+        });
+    }
+    function armarSync(corridas, filas) {
+        var porVivero = {}, porCorrida = {}, inicioDe = {};
+        corridas.forEach(function (c) { inicioDe[c.id] = c.inicio; });
+        filas.forEach(function (f) {   // vienen de la más nueva a la más vieja
+            if (!porVivero[f.vivero_id]) porVivero[f.vivero_id] = f;
+            (porCorrida[f.corrida_id] = porCorrida[f.corrida_id] || []).push(f);
+        });
+        var resultados = Object.keys(porVivero).map(function (k) {
+            var f = porVivero[k];
+            return { vivero_id: f.vivero_id, estado: f.estado, ap_filas: f.ap_filas, r_filas: f.r_filas, error: f.error || '',
+                instance_id: f.instance_id, reintento: f.no_antes ? marcaLocal(f.no_antes).slice(11, 16) : '',
+                en: marcaLocal(f.terminado_en || inicioDe[f.corrida_id]) };
+        });
+        function cuenta(lista) {
+            var x = { total: lista.length, ok: 0, error: 0, sinVincular: 0, enCola: 0 };
+            lista.forEach(function (f) {
+                if (f.estado === 'ok' || f.estado === 'sin_cambios') x.ok++;
+                else if (f.estado === 'error') x.error++;
+                else if (f.estado === 'sin_vincular') x.sinVincular++;
+                else x.enCola++;
+            });
+            return x;
+        }
+        var c = corridas[0], m = marcaLocal(c.inicio), hoyTxt = marcaLocal(new Date().toISOString()).slice(0, 10);
+        var seg = c.fin ? Math.round((Date.parse(c.fin) - Date.parse(c.inicio)) / 1000) : 0;
+        var corrida = { origen: c.origen, hora: m.slice(11, 16), fecha: m.slice(8, 10) + '/' + m.slice(5, 7), hoy: m.slice(0, 10) === hoyTxt,
+            enCurso: !c.fin, duracion: !c.fin ? 'en curso' : seg < 60 ? seg + ' s' : Math.floor(seg / 60) + ' min ' + (seg % 60) + ' s',
+            cuenta: cuenta(porCorrida[c.id] || []) };
+        // Últimas 7 noches: la corrida nocturna de cada día (desde que existe la sincronización)
+        var primera = marcaLocal(corridas[corridas.length - 1].inicio).slice(0, 10), noches = [];
+        var horaAhora = Number(marcaLocal(new Date().toISOString()).slice(11, 13));
+        for (var d = 0; d < 7; d++) {
+            var dia = marcaLocal(new Date(Date.now() - d * 86400000).toISOString()).slice(0, 10);
+            if (dia < primera) break;
+            var cn = corridas.filter(function (x) { return x.origen === 'nocturna' && marcaLocal(x.inicio).slice(0, 10) === dia; })[0];
+            var n = cn ? cuenta(porCorrida[cn.id] || []) : null;
+            noches.push(!n ? { dias: d, res: d === 0 && horaAhora < 2 ? 'Todavía no' : 'No corrió', nivel: d === 0 ? 'warn' : 'err' }
+                : n.enCola ? { dias: d, res: 'En curso', nivel: 'warn' }
+                : n.error ? { dias: d, res: n.error + (n.error === 1 ? ' falló' : ' fallaron') + ' de ' + n.total, nivel: 'err' }
+                : { dias: d, res: n.ok + ' de ' + n.total + ' OK' + (n.sinVincular ? ' · ' + n.sinVincular + ' sin vincular' : ''), nivel: n.sinVincular ? 'warn' : 'ok' });
+        }
+        return { corrida: corrida, resultados: resultados, noches: noches,
+            enCurso: filas.some(function (f) { return f.estado === 'pendiente' || f.estado === 'procesando'; }) };
+    }
+
     function temporadaDe(texto) { var m = String(texto || '').match(/(\d{4}[A-Z])/); return m ? m[1] : ''; }
 
     // ---------------- Pantallas antes de entrar ----------------
@@ -251,7 +310,7 @@
 
     function arrancarApp() {
         window.SB = { cliente: sb, mapRiego: mapRiego, mapAplicacion: mapAplicacion, mapVivero: mapVivero,
-                      cargarPlanes: cargarPlanes, guardarCache: guardarCache, salir: salir };
+                      cargarPlanes: cargarPlanes, cargarSync: cargarSync, guardarCache: guardarCache, salir: salir };
         document.body.classList.remove('sin-sesion');
         if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');
         var s = document.createElement('script');
@@ -292,7 +351,8 @@
                 traerTodo('viveros'), cargarPlanes(), traerTodo('registro_riegos'), traerTodo('registro_aplicaciones'),
                 sb.from('roles').select('*').order('creado_en'), sb.from('perfiles').select('*').order('nombre'),
                 sb.from('studies').select('study_dbid, study_name, trial_carpeta').order('study_dbid'),
-                traerTodo('registro_correcciones'), Local.cola(user.id)
+                traerTodo('registro_correcciones'), Local.cola(user.id),
+                Promise.resolve().then(cargarSync).catch(function (e) { console.warn('No se pudo leer la sincronización', e); return SYNC_VACIO; })
             ]), 45000).then(function (r) {
                 [r[4], r[5], r[6]].forEach(function (x) { if (x.error) throw x.error; });
                 r[5].data.forEach(function (p) { nombres[p.user_id] = p.nombre; });
@@ -319,8 +379,7 @@
                     planes: r[1],
                     registro_riegos: r[2].map(mapRiego).map(conCorrecciones('registro_riegos')),
                     registro_aplicaciones: r[3].map(mapAplicacion).map(conCorrecciones('registro_aplicaciones')),
-                    // Todavía no hay datos reales de la subida a BMS en la app (llega con la Edge Function)
-                    sync: { corrida: { hora: '-', duracion: '-' }, resultados: [], noches: [] },
+                    sync: r[9],   // sincronización con BMS (sync_corridas y sync_resultados)
                     duplicadosBloqueados: 0,
                     pendientesEnvio: 0,
                     catalogos: CFG.catalogos,
