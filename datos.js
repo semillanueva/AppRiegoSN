@@ -1,5 +1,3 @@
-const { version } = require("react");
-
 /* ============================================================
    Bitácora Viveros — conexión con Supabase (fase 1)
    1. Pide correo y contraseña (o la contraseña nueva si viene de
@@ -221,18 +219,18 @@ const { version } = require("react");
         // Al salir se borra la copia de los datos guardada en el dispositivo
         (usuarioId ? Local.borrarUsuario(usuarioId) : Promise.resolve()).catch(function () {}).then(function () {
             return sb.auth.signOut();
-            }).then (function () { location.replace(location.pathname); }, function () {location.replace(location.pathname); });
+        }).then(function () { location.replace(location.pathname); }, function () { location.replace(location.pathname); });
     }
 
     // ---------------- Modo sin señal ----------------
-    var usuarioIs = null; // usuario de la sesión (o el último que entró, si se abre sin señal)
+    var usuarioId = null;   // usuario de la sesión (o el último que entró, si se abre sin señal)
 
-    // guarda en el dispositivo una copia de los datos (sin los registros pendientes: esos están en la cola)
+    // Guarda en el dispositivo una copia de los datos (sin los registros pendientes: esos están en la cola)
     function guardarCache() {
         if (!usuarioId || !window.DATA) return Promise.resolve();
         var copia = JSON.parse(JSON.stringify(window.DATA));
-        copia.registro_riego = copia.registro_reigo.filter(function (r) { return !r.pendiente; });
-        copia.registro_aplicaciones = copia.registro_aplicaciones.filter(function (r) { return !r.penientes; });
+        copia.registro_riegos = copia.registro_riegos.filter(function (r) { return !r.pendiente; });
+        copia.registro_aplicaciones = copia.registro_aplicaciones.filter(function (r) { return !r.pendiente; });
         delete copia.desdeCache;
         return Local.guardarCache(usuarioId, { guardado: window.DATA.desdeCache || new Date().toISOString(), data: copia })
             .catch(function (e) { console.warn('No se pudo guardar la copia sin señal', e); });
@@ -241,9 +239,9 @@ const { version } = require("react");
     // Registros de la cola que todavía no están en Supabase: se muestran como "Sin enviar"
     function agregarPendientes(data, cola) {
         cola.forEach(function (it) {
-            var lista = it.table === 'registros_riegos' ? data.registro_riegos : data.registro_aplicaciones;
-            if (lista.some(function (r) { return r.submission_id === it.fila.submission_idq; })) return;
-            var r = (it.tabla === 'registro_riegos' ? mapRiego: mapAplicacion)(it.fila);
+            var lista = it.tabla === 'registro_riegos' ? data.registro_riegos : data.registro_aplicaciones;
+            if (lista.some(function (r) { return r.submission_id === it.fila.submission_id; })) return;
+            var r = (it.tabla === 'registro_riegos' ? mapRiego : mapAplicacion)(it.fila);
             r.pendiente = true;
             r.correcciones = [];
             lista.push(r);
@@ -257,19 +255,19 @@ const { version } = require("react");
         document.body.classList.remove('sin-sesion');
         if (!/^#\//.test(location.hash)) history.replaceState(null, '', location.pathname + '#/panel');
         var s = document.createElement('script');
-        s.scr = 'app.js' + (VERSION ? '?v=' + VERSION : '');
+        s.src = 'app.js' + (VERSION ? '?v=' + VERSION : '');
         document.body.appendChild(s);
     }
 
-    // Sin señal: abr con la última copia guardad en este dispositivo
+    // Sin señal: abre con la última copia guardada en este dispositivo
     function abrirSinSenal(uid) {
         return (uid ? Promise.resolve(uid) : Local.ultimoUsuario()).then(function (id) {
             if (!id) return null;
-            return Primise.all([Local.leerCache(id), Local.cola(id)]).then(function (r) { return r[0] ? { id: id, cache: r[0], cola: r[1] }: null; });
+            return Promise.all([Local.leerCache(id), Local.cola(id)]).then(function (r) { return r[0] ? { id: id, cache: r[0], cola: r[1] } : null; });
         }).catch(function () { return null; }).then(function (x) {
             if (!x) {
-                return pantalla('<div class="notice warn">No hay señal y este dispositivo no tiene datos guardados. ' +
-                    'Abre la app una vez con señal para poder usuarla sin conexión.</div>' +
+                return pantalla('<div class="notice warn">No hay señal y este dispositivo todavía no tiene datos guardados. ' +
+                    'Abre la app una vez con señal para poder usarla sin conexión.</div>' +
                     '<button type="button" class="btn btn-primary" onclick="location.reload()">Intentar de nuevo</button>');
             }
             usuarioId = x.id;
@@ -280,10 +278,10 @@ const { version } = require("react");
         });
     }
 
-    // ---------------- Cargar datos y arrancar la app --------------------------
+    // ---------------- Cargar datos y arrancar la app ----------------
     function iniciar(user) {
         usuarioId = user.id;
-        pantalla('<div class="kpi-sub">Cargando datos...</div>');
+        pantalla('<div class="kpi-sub">Cargando datos…</div>');
         Local.conTiempo(sb.from('perfiles').select('*').eq('user_id', user.id).maybeSingle(), 20000).then(function (res) {
             if (res.error) throw res.error;
             var perfil = res.data;
