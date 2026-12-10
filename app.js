@@ -336,7 +336,7 @@
                         '<div class="lista-simple">' +
                             '<div><a href="#/registros" data-action="panel-problemas" data-tipo="ambos">Posibles duplicados bloqueados</a><b>' + D.duplicadosBloqueados + '</b></div>' +
                             '<div><a href="#/registros" data-action="panel-problemas" data-tipo="riego">Riegos «NO» sin motivo (7 días)</a><b>' + sinMotivo + '</b></div>' +
-                            '<div><span>Registros esperando señal en tablets</span><b>' + D.pendientesEnvio + '</b></div>' +
+                            '<div><span>Sin enviar en este dispositivo</span><b>' + D.pendientesEnvio + '</b></div>' +
                         '</div>' +
                     '</div>' +
                 '</div>' +
@@ -748,6 +748,11 @@
             if (res.error) { render(); return toast(/fetch|network/i.test(res.error.message) ? 'Sin señal: intenta de nuevo' : res.error.message, true); }
             toast(viveroId ? 'En cola: se sube a BMS en 1 o 2 minutos' : 'Sincronización en cola: empieza en 1 o 2 minutos');
             return refrescarSync();
+        }).catch(function () {
+            // Se cayó la señal a medio camino: se libera el botón
+            estado.guardando = false;
+            render();
+            toast('Sin señal: intenta de nuevo', true);
         });
     }
     // Vuelve a leer el estado de la sincronización; mientras haya algo en curso, cada 15 segundos
@@ -1522,6 +1527,7 @@
             estado.guardando = false;
             if (res.error && res.error.code === '23505') {
                 toast('Este registro ya estaba guardado');
+                traerYaGuardado(tabla, fila.submission_id);
             } else if (res.error && Local.esSinSenal(res.error)) {
                 return guardarSinSenal(tabla, fila, c);
             } else if (res.error) {
@@ -1562,6 +1568,21 @@
             estado.guardando = false;
             render();
             toast('No se pudo guardar en el dispositivo: ' + (e && e.message || e), true);
+        });
+    }
+
+    // El registro ya estaba en Supabase (se tocó Guardar dos veces con señal débil):
+    // se trae la fila guardada para que aparezca sin recargar
+    function traerYaGuardado(tabla, submissionId) {
+        SB.cliente.from(tabla).select('*').eq('submission_id', submissionId).maybeSingle().then(function (r) {
+            if (r.error || !r.data) return;
+            var lista = tabla === 'registro_riegos' ? D.registro_riegos : D.registro_aplicaciones;
+            if (lista.some(function (x) { return x.submission_id === submissionId; })) return;   // ya estaba en pantalla
+            var nuevo = tabla === 'registro_riegos' ? SB.mapRiego(r.data) : SB.mapAplicacion(r.data);
+            nuevo.correcciones = [];
+            lista.push(nuevo);
+            SB.guardarCache();
+            render();
         });
     }
 
